@@ -157,6 +157,22 @@ impl OriginGovernor {
     }
 
     /// Returns the current dynamic AIMD concurrency cap for `origin`.
+    pub(crate) fn warm_start(&self, origin: &OriginKey, safe: usize, multiplexed: bool) {
+        let mut map = self.origins.lock().expect("governor lock poisoned");
+        let state = map
+            .entry(origin.clone())
+            .or_insert_with(|| OriginState::new(&self.config, Instant::now()));
+        if state.active == 0 && state.throttle_attempt == 0 {
+            state.hard_cap = if multiplexed {
+                self.config.h2_hard_cap
+            } else {
+                self.config.h1_hard_cap
+            }
+            .max(1);
+            state.cap = safe.clamp(1, state.hard_cap);
+        }
+    }
+
     pub fn current_cap(&self, origin: &OriginKey) -> usize {
         let map = self.origins.lock().expect("governor lock poisoned");
         map.get(origin)
@@ -347,7 +363,11 @@ impl OriginGovernor {
 
                 if prev == 0.0 || current_bps >= prev * 1.12 {
                     if state.cap < state.hard_cap {
-                        state.cap += 1;
+                        state.cap = if state.active >= state.cap && state.cap < 8 {
+                            (state.cap * 2).min(state.hard_cap)
+                        } else {
+                            state.cap + 1
+                        };
                         changed = true;
                     }
                 } else if current_bps < prev * 0.65 && state.active >= state.cap && state.cap > 1 {

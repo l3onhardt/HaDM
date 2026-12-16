@@ -26,7 +26,44 @@ use crate::muxer::{DEFAULT_MUX_TIMEOUT, MuxBackend, MuxInput, MuxRequest, run_lo
 
 /// Scale factor ensuring `SegmentOverview` always has `total >= 128` even for 1-segment streams.
 const OVERVIEW_SCALE: u64 = 1024;
-const MAX_SEGMENT_RETRIES: u32 = 3;
+const MAX_SEGMENT_RETRIES: u32 = 5;
+
+pub(crate) struct UsefulRate {
+    last: Instant,
+    pending: u64,
+    speed: f64,
+}
+
+impl UsefulRate {
+    pub(crate) fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            pending: 0,
+            speed: 0.0,
+        }
+    }
+
+    pub(crate) fn received(&mut self, bytes: u64) {
+        self.pending += bytes;
+        let now = Instant::now();
+        let seconds = now.duration_since(self.last).as_secs_f64();
+        if seconds >= 0.1 {
+            let instant = self.pending as f64 / seconds;
+            let alpha = if self.speed == 0.0 {
+                1.0
+            } else {
+                1.0 - (-seconds / 1.5).exp()
+            };
+            self.speed += alpha * (instant - self.speed);
+            self.last = now;
+            self.pending = 0;
+        }
+    }
+
+    pub(crate) fn bps(&self) -> u64 {
+        self.speed.round() as u64
+    }
+}
 
 /// Configuration for executing a multi-track media download + lossless remux.
 #[derive(Clone)]
@@ -54,10 +91,10 @@ pub struct DownloadOutcome {
 #[derive(Clone)]
 struct SegmentWork {
     global_idx: u64,
-    track_idx: usize,
     track_id: String,
     segment: SegmentRef,
     part_path: PathBuf,
+    clear_ts: bool,
 }
 
 struct SharedProgress {
@@ -68,7 +105,7 @@ struct SharedProgress {
     total_segments: u64,
     estimated_total_bytes: Option<u64>,
     workers: HashMap<u8, WorkerTelemetry>,
-    started_at: Instant,
+    rate: UsefulRate,
     protocol: Option<String>,
 }
 
@@ -81,9 +118,8 @@ impl SharedProgress {
         status: TaskStatus,
         transient_error: Option<Fault>,
     ) -> ProgressSnapshot {
-        let elapsed_ms = self.started_at.elapsed().as_millis().max(1) as u64;
         let useful_bps = if status == TaskStatus::Running {
-            (u128::from(self.accepted_bytes) * 1_000 / u128::from(elapsed_ms)) as u64
+            self.rate.bps()
         } else {
             0
         };
@@ -110,6 +146,9 @@ impl SharedProgress {
         workers.sort_by_key(|w| w.slot);
 
         ProgressSnapshot {
+            integrity_state: None,
+            diagnostic_code: None,
+            diagnostic_hint: None,
             id: task_id,
             epoch,
             seq,
@@ -132,7 +171,7 @@ impl SharedProgress {
 
 /// Computes the task-scoped staging directory under `scratch_root`.
 pub fn staging_dir_for_task(scratch_root: &Path, task_id: TaskId) -> PathBuf {
-    scratch_root.join(format!("pdm-media-{}", hex::encode(task_id)))
+    pdm_core::storage::media_staging_dir(scratch_root, task_id)
 }
 
 /// Downloads all segments of `tracks` concurrently with AES-128 decryption and
@@ -172,15 +211,9 @@ pub async fn download_and_mux_tracks(
         }
     }
 
-    let staging_dir = staging_dir_for_task(&cfg.scratch_root, cfg.task_id);
-    let mut digest = Sha256::new();
-    for track in tracks {
-        digest.update(track.id.as_bytes());
-        for segment in &track.segments {
-            digest.update(format!("{segment:?}").as_bytes());
-        }
-    }
-    let version = staging_dir.join(hex::encode(digest.finalize()));
+    let staging_dir = pdm_core::storage::prepare_media_staging(&cfg.scratch_root, cfg.task_id)
+        .map_err(|e| Fault::storage_error(e.to_string(), false))?;
+    let version = staging_dir.join("segments-v2");
     let init_dir = version.join("init");
     let tracks_dir = version.join("tracks");
     let staged_dir = staging_dir.join("staged");
@@ -248,7 +281,7 @@ pub async fn download_and_mux_tracks(
         total_segments: total_segments as u64,
         estimated_total_bytes,
         workers: HashMap::new(),
-        started_at: Instant::now(),
+        rate: UsefulRate::new(),
         protocol: Some("h2".to_string()),
     };
 
@@ -256,8 +289,12 @@ pub async fn download_and_mux_tracks(
     let mut track_part_paths: Vec<Vec<PathBuf>> = Vec::with_capacity(tracks.len());
     let mut global_idx: u64 = 0;
 
-    for (t_idx, track) in tracks.iter().enumerate() {
-        let t_dir = tracks_dir.join(format!("t{t_idx}_{}", sanitize_filename_token(&track.id)));
+    for track in tracks {
+        let track_key = Sha256::digest(format!(
+            "{:?}|{}|{:?}|{:?}",
+            track.role, track.id, track.codec, track.segment_container
+        ));
+        let t_dir = tracks_dir.join(hex::encode(track_key));
         tokio::fs::create_dir_all(&t_dir).await.map_err(|e| {
             Fault::storage_error(format!("Failed to create track staging dir: {e}"), false)
         })?;
@@ -266,7 +303,7 @@ pub async fn download_and_mux_tracks(
         let mut parts = Vec::with_capacity(track.segments.len());
 
         for seg in &track.segments {
-            let part_path = t_dir.join(format!("seg_{:06}.part", seg.ordinal));
+            let part_path = t_dir.join(format!("seg_{:06}_{}.part", seg.ordinal, segment_key(seg)));
             parts.push(part_path.clone());
 
             if let Ok(meta) = tokio::fs::metadata(&part_path).await
@@ -275,16 +312,19 @@ pub async fn download_and_mux_tracks(
                 // Already downloaded & decrypted in a prior run (resume!)
                 let span_start = global_idx * OVERVIEW_SCALE;
                 let span_end = (global_idx + 1) * OVERVIEW_SCALE;
-                progress_state.overview.mark_completed_span(span_start, span_end);
+                progress_state
+                    .overview
+                    .mark_completed_span(span_start, span_end);
                 progress_state.accepted_bytes =
                     progress_state.accepted_bytes.saturating_add(meta.len());
                 progress_state.completed_segments += 1;
             } else {
                 q.push_back(SegmentWork {
                     global_idx,
-                    track_idx: t_idx,
                     track_id: track.id.clone(),
                     segment: seg.clone(),
+                    clear_ts: track.segment_container == crate::model::SegmentContainer::MpegTs
+                        && matches!(seg.encryption, SegmentEncryption::None),
                     part_path,
                 });
             }
@@ -310,6 +350,7 @@ pub async fn download_and_mux_tracks(
     }
 
     let queue = Arc::new(Mutex::new(interleaved));
+    progress_state.rate = UsefulRate::new();
     let progress = Arc::new(Mutex::new(progress_state));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let first_error: Arc<Mutex<Option<Fault>>> = Arc::new(Mutex::new(None));
@@ -323,7 +364,7 @@ pub async fn download_and_mux_tracks(
 
     // Step 3: Spawn bounded worker pool
     let worker_count = cfg.concurrency.clamp(1, 16).min(total_segments.max(1));
-    let mut handles = Vec::with_capacity(worker_count);
+    let mut handles = tokio::task::JoinSet::new();
 
     for slot in 0..worker_count {
         let slot_u8 = slot as u8;
@@ -339,7 +380,7 @@ pub async fn download_and_mux_tracks(
         let epoch = cfg.epoch;
         let seq_c = seq_counter.clone();
 
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             loop {
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -400,7 +441,8 @@ pub async fn download_and_mux_tracks(
                 .await;
 
                 match fetch_res {
-                    Ok(plain_bytes) => {
+                    Ok(mut plain_bytes) => {
+                        if item.clear_ts { strip_ts_prefix(&mut plain_bytes); }
                         if let Err(e) = write_file_atomic(&item.part_path, &plain_bytes).await {
                             stop.store(true, Ordering::Release);
                             let mut guard = err_slot.lock().await;
@@ -417,6 +459,7 @@ pub async fn download_and_mux_tracks(
                             p.overview.mark_completed_span(span_start, span_end);
                             p.overview.set_worker_cursor(slot_u8, Some(span_end));
                             p.accepted_bytes = p.accepted_bytes.saturating_add(seg_len);
+                            p.rate.received(seg_len);
                             p.wire_bytes = p.wire_bytes.saturating_add(seg_len);
                             p.completed_segments += 1;
                             if let Some(w) = p.workers.get_mut(&slot_u8) {
@@ -447,17 +490,16 @@ pub async fn download_and_mux_tracks(
                         break;
                     }
                 }
-                let _ = item.track_idx;
             }
 
             let mut p = prog.lock().await;
             p.overview.set_worker_cursor(slot_u8, None);
             p.workers.remove(&slot_u8);
-        }));
+        });
     }
 
-    for handle in handles {
-        let _ = handle.await;
+    while let Some(result) = handles.join_next().await {
+        result.map_err(|e| Fault::new("UPSTREAM_ERROR", e.to_string(), true))?;
     }
 
     // Check pause/cancel before error/mux
@@ -752,7 +794,19 @@ async fn fetch_bytes_with_retry(
                         }
                         return Err(err);
                     }
-                    if buf.is_empty() || byte_range.is_some_and(|r| buf.len() as u64 != r.length) {
+                    let declared = resp
+                        .headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+                    if buf.is_empty()
+                        || declared.is_some_and(|len| len != buf.len() as u64)
+                        || byte_range.is_some_and(|r| buf.len() as u64 != r.length)
+                    {
+                        if attempt < MAX_SEGMENT_RETRIES {
+                            attempt += 1;
+                            tokio::time::sleep(backoff_delay(attempt, None)).await;
+                            continue;
+                        }
                         return Err(Fault::new(
                             "INVALID_CONTENT_RANGE",
                             "Incomplete media segment",
@@ -779,12 +833,8 @@ async fn fetch_bytes_with_retry(
                     .with_upstream_status(status));
                 }
                 if (status == 429 || status >= 500) && attempt < MAX_SEGMENT_RETRIES {
-                    let retry_after_ms = resp
-                        .headers
-                        .get(http::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|secs| secs.saturating_mul(1_000).min(5_000));
+                    let retry_after_ms = pdm_net::parse_retry_after(&resp.headers)
+                        .map(|delay| delay.as_millis().min(30000) as u64);
                     attempt += 1;
                     tokio::time::sleep(backoff_delay(attempt, retry_after_ms)).await;
                     continue;
@@ -808,10 +858,10 @@ async fn fetch_bytes_with_retry(
     }
 }
 
-fn backoff_delay(attempt: u32, hint_ms: Option<u64>) -> Duration {
-    let base_ms = 150u64.saturating_mul(1u64 << attempt.min(5));
-    let ms = hint_ms.unwrap_or(base_ms).min(5_000);
-    Duration::from_millis(ms)
+pub(crate) fn backoff_delay(attempt: u32, hint_ms: Option<u64>) -> Duration {
+    let base = 150u64 << attempt.min(5);
+    let delay = rand::random_range(base / 2..=base).max(hint_ms.unwrap_or_default().min(30000));
+    Duration::from_millis(delay)
 }
 
 #[derive(PartialEq, Eq)]
@@ -854,15 +904,55 @@ fn segment_already_contains_init(seg: &SegmentRef, init: &InitSegment) -> bool {
         && init.byte_range.is_some_and(|r| r.offset == 0)
 }
 
+fn strip_ts_prefix(data: &mut Vec<u8>) {
+    if data.first() == Some(&0x47) || data.len() < 3 * 188 { return; }
+    for offset in 1..=4096.min(data.len() - 3 * 188) {
+        let payload = &data[offset..];
+        if payload.len().is_multiple_of(188)
+            && payload
+                .chunks_exact(188)
+                .take(8)
+                .all(|packet| packet[0] == 0x47)
+        {
+            data.drain(..offset);
+            return;
+        }
+    }
+}
+
+fn segment_key(seg: &SegmentRef) -> String {
+    let mut hash = Sha256::new();
+    hash.update(seg.ordinal.to_le_bytes());
+    hash.update(seg.media_sequence.to_le_bytes());
+    hash.update(seg.discontinuity_epoch.to_le_bytes());
+    for time in [seg.start_time, seg.duration] {
+        hash.update(time.ticks.to_le_bytes());
+        hash.update(time.timescale.to_le_bytes());
+    }
+    if let Some(range) = seg.byte_range {
+        hash.update(range.offset.to_le_bytes());
+        hash.update(range.length.to_le_bytes());
+    }
+    if let Some(init) = &seg.init {
+        hash.update(init_cache_key(init));
+    }
+    if let SegmentEncryption::Aes128 { key_uri, iv, .. } = &seg.encryption {
+        hash.update(key_uri.path());
+        hash.update(iv);
+    }
+    hash.update(seg.uri.path());
+    hex::encode(hash.finalize())[..32].to_owned()
+}
+
 fn init_cache_key(init: &InitSegment) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(init.uri.as_str().as_bytes());
+    hasher.update(init.uri.path().as_bytes());
     if let Some(br) = init.byte_range {
         hasher.update(br.offset.to_le_bytes());
         hasher.update(br.length.to_le_bytes());
     }
     if let SegmentEncryption::Aes128 { key_uri, iv, .. } = &init.encryption {
-        hasher.update(key_uri.as_str().as_bytes());
+        hasher.update(key_uri.path().as_bytes());
         hasher.update(iv);
     }
     hex::encode(hasher.finalize())[..16].to_string()
@@ -890,17 +980,27 @@ pub(crate) fn validate_range(
     ))
 }
 
-async fn is_completed_part(path: &Path) -> bool {
+pub(crate) async fn is_completed_part(path: &Path) -> bool {
     let Ok(expected) = tokio::fs::read(path.with_extension("sha256")).await else {
         return false;
     };
-    let Ok(data) = tokio::fs::read(path).await else {
-        return false;
-    };
-    !data.is_empty() && Sha256::digest(data)[..] == expected
+    if expected.len() != 32 { return false; }
+    let Ok(mut file) = tokio::fs::File::open(path).await else { return false; };
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut has_data = false;
+    loop {
+        use tokio::io::AsyncReadExt;
+        match file.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(n) => { hash.update(&buffer[..n]); has_data = true; }
+            Err(_) => return false,
+        }
+    }
+    has_data && hash.finalize()[..] == expected
 }
 
-async fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), Fault> {
+pub(crate) async fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), Fault> {
     let tmp_name = format!(
         ".{}.tmp",
         path.file_name()
@@ -932,17 +1032,26 @@ async fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), Fault> {
     Ok(())
 }
 
-fn sanitize_filename_token(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(48)
-        .collect()
+#[test]
+fn disguised_png_ts_is_stripped_only_on_packet_boundaries() {
+    let mut ts = vec![0; 188 * 4];
+    for packet in ts.chunks_exact_mut(188) {
+        packet[0] = 0x47;
+    }
+    let mut disguised = [b"\x89PNG\r\n\x1a\n".as_slice(), &ts].concat();
+    strip_ts_prefix(&mut disguised);
+    assert_eq!(disguised, ts);
+    for mut input in [
+        ts.clone(),
+        vec![0; 900],
+        [b"GIF".as_slice(), &ts[..376]].concat(),
+        [b"GIF".as_slice(), &ts, &[0]].concat(),
+        [vec![0; 4097], ts].concat(),
+    ] {
+        let original = input.clone();
+        strip_ts_prefix(&mut input);
+        assert_eq!(input, original);
+    }
 }
 
 #[test]

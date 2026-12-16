@@ -9,6 +9,7 @@ import type {
   CreateMediaPayload,
   CreateTaskPayload,
   Health,
+  HttpHeaders,
   ProbeInfo,
   Row,
   SecretPayload,
@@ -41,13 +42,13 @@ export interface DaemonClient {
   listTasks(): Promise<Row[]>;
   getTaskDetail(id: string): Promise<TaskDetail>;
   revealSensitive(id: string, fields: Array<'url' | 'headers'>): Promise<SecretPayload>;
-  probe(url: string, torrentBase64?: string): Promise<ProbeInfo>;
+  probe(url: string, torrentBase64?: string, headers?: HttpHeaders): Promise<ProbeInfo>;
   createTask(payload: CreateTaskPayload): Promise<Row>;
   createMediaTask(payload: CreateMediaPayload): Promise<Row>;
   pauseTask(id: string, rev: number): Promise<Row>;
   resumeTask(id: string, rev: number): Promise<Row>;
   retryTask(id: string, rev: number): Promise<Row>;
-  refreshSource(id: string, rev: number, url: string, audioUrl?: string): Promise<Row>;
+  refreshSource(id: string, rev: number, url: string, audioUrl?: string, confirmSampleResume?: boolean): Promise<Row>;
   cancelTask(id: string, rev: number): Promise<Row>;
   deleteTask(id: string, rev: number, deleteFile: boolean): Promise<void>;
   batchOp(op: 'pause_all' | 'resume_all' | 'clear_completed'): Promise<void>;
@@ -57,7 +58,7 @@ export interface DaemonClient {
   patchSettings(patch: Partial<Settings>, rev: number): Promise<SettingsView>;
   getBrowserStatus(): Promise<BrowserIntegrationStatus | null>;
   repairBrowserIntegration(): Promise<BrowserIntegrationStatus | null>;
-  updateTorrentFiles(id: string, rev: number, selected: boolean[]): Promise<TaskDetail | null>;
+  updateTorrentFiles(id: string, rev: number, selected: boolean[], sequential?: boolean): Promise<TaskDetail | null>;
   shutdownDaemon(): Promise<void>;
   subscribe(onEvent: (ev: WsEvent) => void): () => void;
   updateSubscription(params: { rows: string[]; maps: string[]; inspect: string | null; hz: number }): void;
@@ -142,6 +143,8 @@ class MockDaemonClient implements DaemonClient {
     tool_paths: { yt_dlp_path: null, ffmpeg_path: null, ffprobe_path: null, deno_path: null, node_path: null },
     default_dir: 'C:\\Users\\User\\Downloads',
     max_tasks: 4,
+    strict_http_resume: false,
+    max_peers_per_torrent: 60,
     max_connections: 8,
     speed_limit_Bps: null,
     limit_enabled: false,
@@ -258,9 +261,10 @@ class MockDaemonClient implements DaemonClient {
     const session = this.sessions.get(payload.resolution_id);
     const variant = session?.state.plan?.variants.find(v => v.id === payload.variant_id);
     if (!session || session.state.revision !== payload.revision || !variant) throw new Error('INVALID_TRACK_SELECTION');
-    const row = await this.createTask({
+    const row = await this.addMockTask({
       source: { type: 'http', url: session.url }, is_media: true, category: variant.audio_only ? 'audio' : 'video',
-      directory: payload.directory, filename: payload.filename, start: payload.start,
+      directory: payload.directory, filename: payload.filename || session.state.plan?.metadata.title + '.' + variant.container,
+      start: payload.start,
     });
     const task = this.tasks.get(row.id)!;
     task.row.quality_label = variant.quality_label;
@@ -677,6 +681,9 @@ class MockDaemonClient implements DaemonClient {
     // 9. Active BitTorrent / Magnet task (Phase 4 unlocked, Teal piece map & multi-file checklist)
     const btId = '0195a001-0009-7000-8000-000000000009';
     const btStats: TorrentStats = {
+      trackers_ok: 3, trackers_total: 4, dht_active: true,
+      discovered_peers: 86, handshaked_peers: 34, active_downloading_peers: 12,
+      known_availability_pct: 100, is_private: false, sequential: false,
       info_hash: 'a88fda5954e89178c372716a6a78b8180ed4dad3',
       peers_connected: 18,
       seeds_connected: 42,
@@ -741,6 +748,10 @@ class MockDaemonClient implements DaemonClient {
 
     // Mark HLS/DASH mock tasks as using pure-Rust fMP4 fast remuxer
     for (const st of this.tasks.values()) {
+      if (st.row.kind === 'http') {
+        st.row.integrity_state = st.row.status === 'completed' ? 'hash_verified'
+          : st.row.status === 'running' ? 'validator_matched' : 'unverified';
+      }
       if (st.media) {
         st.muxer = 'rust_fmp4';
       }
@@ -889,7 +900,7 @@ class MockDaemonClient implements DaemonClient {
             type: 'task.inspector_tick',
             payload: {
               at_ms: now,
-              progress: { ...st.row },
+              progress: { ...st.row, torrent: st.torrent ? { ...st.torrent, files: [] } : null },
               workers: st.workers.map((w) => ({ ...w })),
             },
           });
@@ -911,7 +922,7 @@ class MockDaemonClient implements DaemonClient {
   async getHealth(): Promise<Health> {
     return {
       api: 1,
-      version: '0.1.0',
+      version: '1.1.0',
       boot_id: '0195a001-boot-7000-8000-000000000001',
       state: 'ready',
       capabilities: [
@@ -993,7 +1004,7 @@ class MockDaemonClient implements DaemonClient {
     return out;
   }
 
-  async probe(url: string, torrentBase64?: string): Promise<ProbeInfo> {
+  async probe(url: string, torrentBase64?: string, _headers?: HttpHeaders): Promise<ProbeInfo> {
     await new Promise((r) => setTimeout(r, 220));
     const trimmed = url.trim();
     if (torrentBase64 || /\.torrent(\?|$)/i.test(trimmed)) {
@@ -1076,6 +1087,10 @@ class MockDaemonClient implements DaemonClient {
   }
 
   async createTask(payload: CreateTaskPayload): Promise<Row> {
+    return this.addMockTask(payload);
+  }
+
+  private async addMockTask(payload: CreateTaskPayload): Promise<Row> {
     const now = Date.now();
     const id = `0195a001-${String(now).slice(-4)}-7000-8000-${Math.random().toString(16).slice(2, 14).padEnd(12, '0')}`;
     const isBt = payload.source.type === 'magnet' || payload.source.type === 'torrent';
@@ -1122,6 +1137,10 @@ class MockDaemonClient implements DaemonClient {
     const torrent: TorrentStats | null = isBt
       ? {
           info_hash: 'c0ffee1234567890abcdef1234567890abcdef12',
+          trackers_ok: isStart ? 2 : 0, trackers_total: 3, dht_active: isStart,
+          discovered_peers: isStart ? 48 : 0, handshaked_peers: isStart ? 16 : 0,
+          active_downloading_peers: isStart ? 8 : 0, known_availability_pct: isStart ? 94 : 0,
+          is_private: false, sequential: false,
           peers_connected: isStart ? 12 : 0,
           seeds_connected: isStart ? 28 : 0,
           upload_speed_Bps: isStart ? 2_100_000 : 0,
@@ -1135,6 +1154,7 @@ class MockDaemonClient implements DaemonClient {
       id,
       rev: 1,
       kind: isBt ? 'bittorrent' : 'http',
+      integrity_state: isBt ? null : 'unverified',
       is_media: payload.is_media ?? false,
       status: isStart ? 'running' : 'paused',
       category: payload.category ?? 'other',
@@ -1232,11 +1252,20 @@ class MockDaemonClient implements DaemonClient {
     return { ...st.row };
   }
 
-  async refreshSource(id: string, _rev: number, url: string): Promise<Row> {
+  async refreshSource(id: string, _rev: number, url: string, _audioUrl?: string, confirmSampleResume?: boolean): Promise<Row> {
     const task = this.tasks.get(id);
     if (!task) throw new Error('Task not found');
+    const previous = new URL(task.realUrl);
+    const next = new URL(url);
+    if (task.row.kind === 'http' && !task.row.is_media && task.row.done_bytes > 0 &&
+        (task.row.integrity_state === 'unverified' || task.row.integrity_state === 'sample_matched') &&
+        (previous.origin !== next.origin || previous.pathname !== next.pathname)) {
+      if (!confirmSampleResume) throw new Error('SOURCE_IDENTITY_UNVERIFIED');
+      task.row.integrity_state = 'sample_matched';
+    }
     task.realUrl = url;
-    task.displayUrl = new URL(url).origin;
+    task.displayUrl = next.origin;
+    task.row.host = next.hostname;
     return this.retryTask(id);
   }
 
@@ -1320,11 +1349,13 @@ class MockDaemonClient implements DaemonClient {
     return this.getBrowserStatus();
   }
 
-  async updateTorrentFiles(id: string, _rev: number, selected: boolean[]): Promise<TaskDetail | null> {
+  async updateTorrentFiles(id: string, _rev: number, selected: boolean[], sequential?: boolean): Promise<TaskDetail | null> {
     const st = this.tasks.get(id);
     if (!st || !st.torrent) return null;
+    if (!selected.some(Boolean)) throw new Error('VALIDATION_ERROR');
     st.torrent = {
       ...st.torrent,
+      sequential: sequential ?? st.torrent.sequential,
       files: st.torrent.files.map((f, idx) => ({
         ...f,
         selected: selected[idx] ?? f.selected,
@@ -1486,9 +1517,9 @@ class TauriDaemonClient implements DaemonClient {
     return this.invokeCmd<SecretPayload>('daemon_reveal_sensitive', { id, fields });
   }
 
-  async probe(url: string, torrentBase64?: string): Promise<ProbeInfo> {
-    if (await this.isExplicitMock()) return this.mockClient!.probe(url, torrentBase64);
-    return this.invokeCmd<ProbeInfo>('daemon_probe', { url, torrentBase64: torrentBase64 ?? null });
+  async probe(url: string, torrentBase64?: string, headers?: HttpHeaders): Promise<ProbeInfo> {
+    if (await this.isExplicitMock()) return this.mockClient!.probe(url, torrentBase64, headers);
+    return this.invokeCmd<ProbeInfo>('daemon_probe', { url, torrentBase64: torrentBase64 ?? null, headers: headers ?? null });
   }
 
   async createTask(payload: CreateTaskPayload): Promise<Row> {
@@ -1511,9 +1542,9 @@ class TauriDaemonClient implements DaemonClient {
     return this.invokeCmd<Row>('daemon_task_action', { id, rev, action: 'resume' });
   }
 
-  async refreshSource(id: string, rev: number, url: string, audioUrl?: string): Promise<Row> {
-    if (await this.isExplicitMock()) return this.mockClient!.refreshSource(id, rev, url);
-    return this.invokeCmd<Row>('daemon_refresh_source', { id, rev, url, audioUrl: audioUrl ?? null });
+  async refreshSource(id: string, rev: number, url: string, audioUrl?: string, confirmSampleResume?: boolean): Promise<Row> {
+    if (await this.isExplicitMock()) return this.mockClient!.refreshSource(id, rev, url, audioUrl, confirmSampleResume);
+    return this.invokeCmd<Row>('daemon_refresh_source', { id, rev, url, audioUrl: audioUrl ?? null, confirmSampleResume: confirmSampleResume ?? false });
   }
 
   async retryTask(id: string, rev: number): Promise<Row> {
@@ -1567,9 +1598,9 @@ class TauriDaemonClient implements DaemonClient {
     return this.invokeCmd<BrowserIntegrationStatus>('daemon_browser_repair');
   }
 
-  async updateTorrentFiles(id: string, rev: number, selected: boolean[]): Promise<TaskDetail | null> {
-    if (await this.isExplicitMock()) return this.mockClient!.updateTorrentFiles(id, rev, selected);
-    return this.invokeCmd<TaskDetail>('daemon_update_torrent_files', { id, rev, selected }).catch(() => null);
+  async updateTorrentFiles(id: string, rev: number, selected: boolean[], sequential?: boolean): Promise<TaskDetail | null> {
+    if (await this.isExplicitMock()) return this.mockClient!.updateTorrentFiles(id, rev, selected, sequential);
+    return this.invokeCmd<TaskDetail>('daemon_update_torrent_files', { id, rev, selected, sequential: sequential ?? null });
   }
 
   async shutdownDaemon(): Promise<void> {

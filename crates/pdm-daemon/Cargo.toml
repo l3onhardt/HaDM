@@ -40,5 +40,7 @@ uuid.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+pdm-torrent.workspace = true
+sha1.workspace = true
 pdm-ipc = { workspace = true, features = ["wire", "async-client", "sync-client"] }
 tokio-tungstenite.workspace = true

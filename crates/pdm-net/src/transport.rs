@@ -84,6 +84,17 @@ pub struct HttpResponse {
 /// Pluggable transport abstraction (H1/H2 via `reqwest` + opportunistic HTTP/3 QUIC via `quinn`/`h3`).
 pub trait HttpTransport: Send + Sync {
     fn execute(&self, request: HttpRequest) -> Op<'_, HttpResponse>;
+
+    /// Also track origin changes on intermediate redirect hops, even if the
+    /// final URL returns to the original host.
+    fn execute_probe(&self, request: HttpRequest) -> Op<'_, (HttpResponse, bool)> {
+        Box::pin(async move {
+            let origin = request.url.origin();
+            let response = self.execute(request).await?;
+            let crossed = response.final_url.origin() != origin;
+            Ok((response, crossed))
+        })
+    }
 }
 
 /// Canonical wire protocol label (`h1`, `h2`, `h3`) matching `docs/protocol-and-ipc.md`.
@@ -368,7 +379,8 @@ impl ReqwestTransport {
         None
     }
 
-    async fn execute_inner(&self, request: HttpRequest) -> Result<HttpResponse, Fault> {
+    async fn execute_inner(&self, request: HttpRequest) -> Result<(HttpResponse, bool), Fault> {
+        let mut crossed = false;
         let mut current_url = request.url;
         let mut current_method = request.method;
         let mut current_body = request.body;
@@ -448,10 +460,11 @@ impl ReqwestTransport {
                                 &mut current_body,
                                 &mut current_headers,
                             )?;
+                            crossed |= current_url.origin() != next_url.origin();
                             current_url = next_url;
                             continue;
                         }
-                        return Ok(h3_resp);
+                        return Ok((h3_resp, crossed));
                     }
                     Err(err) => {
                         let backoff = self.alt_svc.record_failure(&current_url);
@@ -510,6 +523,7 @@ impl ReqwestTransport {
                     &mut current_body,
                     &mut current_headers,
                 )?;
+                crossed |= current_url.origin() != next_url.origin();
                 current_url = next_url;
                 continue;
             }
@@ -517,15 +531,18 @@ impl ReqwestTransport {
             let version = resp.version();
             let headers = resp.headers().clone();
             let stream = resp.bytes_stream();
-            return Ok(HttpResponse {
-                status,
-                version,
-                headers,
-                final_url: current_url,
-                body: Box::new(ReqwestBody {
-                    stream: Box::pin(stream),
-                }),
-            });
+            return Ok((
+                HttpResponse {
+                    status,
+                    version,
+                    headers,
+                    final_url: current_url,
+                    body: Box::new(ReqwestBody {
+                        stream: Box::pin(stream),
+                    }),
+                },
+                crossed,
+            ));
         }
 
         Err(Fault::new(
@@ -592,6 +609,10 @@ fn resolve_redirect_hop(
 
 impl HttpTransport for ReqwestTransport {
     fn execute(&self, request: HttpRequest) -> Op<'_, HttpResponse> {
+        Box::pin(async move { Ok(self.execute_inner(request).await?.0) })
+    }
+
+    fn execute_probe(&self, request: HttpRequest) -> Op<'_, (HttpResponse, bool)> {
         Box::pin(self.execute_inner(request))
     }
 }

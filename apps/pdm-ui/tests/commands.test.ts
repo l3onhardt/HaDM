@@ -18,12 +18,24 @@ it('passes the Rust command names and exact camelCase arguments with snake_case 
     await client.installTool('yt-dlp');
     await client.getThumbnailDataUrl('cover');
     await client.patchSettings({ locale: 'en-US' }, 4);
+    const headers = { cookie: 'test=1', referer: 'https://files.test/' };
+    const url = 'https://files.test/a.zip';
+    await client.probe(url, undefined, headers);
+    await client.updateTorrentFiles('task', 5, [true, false], false);
+    await client.refreshSource('task', 6, url);
+    await client.refreshSource('task', 6, url, undefined, true);
     expect(invoke.mock.calls.map(([name, args]) => [name, args])).toEqual([
       ['is_mock_mode', {}], ['pick_directory', { initialDir: 'D:/' }], ['pick_executable', { tool: 'ffmpeg' }],
       ['daemon_start_media_resolution', { payload: start }], ['daemon_get_media_resolution', { id: 'session' }],
       ['daemon_cancel_media_resolution', { id: 'session' }], ['daemon_create_resolved_download', { payload: download }],
       ['daemon_get_tools_status', {}], ['daemon_install_tool', { tool: 'yt-dlp', rollback: false }],
       ['daemon_get_thumbnail_data_url', { id: 'cover' }], ['daemon_patch_settings', { patch: { locale: 'en-US' }, rev: 4 }],
+      ['daemon_probe', { url, torrentBase64: null, headers }],
+      ['daemon_update_torrent_files', { id: 'task', rev: 5, selected: [true, false], sequential: false }],
+      ['daemon_refresh_source', { id: 'task', rev: 6, url, audioUrl: null, confirmSampleResume: false }],
+      ['daemon_refresh_source', { id: 'task', rev: 6, url, audioUrl: null, confirmSampleResume: true }],
     ]);
+    invoke.mockRejectedValueOnce('VALIDATION_ERROR');
+    await expect(client.updateTorrentFiles('task', 7, [false])).rejects.toBe('VALIDATION_ERROR');
   } finally { vi.unstubAllGlobals(); }
 });

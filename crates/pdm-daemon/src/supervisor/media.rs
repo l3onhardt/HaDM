@@ -12,6 +12,7 @@ pub(super) type Pending = (u32, oneshot::Sender<Result<Box<MediaPlan>, WireError
 pub(super) struct Session {
     owner: Option<String>,
     url: String,
+    headers: Option<WireHeaders>,
     view: MediaResolution,
     plan: Option<Arc<MediaPlan>>,
     token: CancellationToken,
@@ -174,6 +175,7 @@ impl TransferSupervisor {
                 Session {
                     owner: owner.clone(),
                     url: req.url.clone(),
+                    headers: req.headers.clone(),
                     view: view.clone(),
                     plan: None,
                     token: token.clone(),
@@ -256,7 +258,7 @@ impl TransferSupervisor {
         }
         let plan = session.plan.as_ref().ok_or_else(invalid)?;
         let Some(request_id) = req.request_id.clone() else {
-            return self.enqueue(plan, &session.url, req, owner, None);
+            return self.enqueue(plan, &session.url, session.headers.clone(), req, owner, None);
         };
         if request_id.is_empty() || request_id.len() > 128 {
             return Err(ApiError::new(
@@ -279,7 +281,7 @@ impl TransferSupervisor {
                 .get_task_detail(value["task_id"].as_str().ok_or_else(invalid)?)?
                 .task);
         }
-        let row = self.enqueue(plan, &session.url, req, owner, None)?;
+        let row = self.enqueue(plan, &session.url, session.headers.clone(), req, owner, None)?;
         self.app.record_idempotency(
             &principal,
             &request_id,
@@ -293,6 +295,7 @@ impl TransferSupervisor {
         &self,
         plan: &MediaPlan,
         url: &str,
+        original_headers: Option<WireHeaders>,
         req: CreateResolvedDownloadRequest,
         owner: Option<&str>,
         base: Option<CreateTaskRequest>,
@@ -303,6 +306,7 @@ impl TransferSupervisor {
         let mut src =
             model::select(plan, url, &req.variant_id, req.audio_id.as_deref()).map_err(wire)?;
         src.profile_id = owner.map(String::from);
+        src.original_headers = original_headers;
         let v = plan
             .summary
             .variants
@@ -470,7 +474,7 @@ impl TransferSupervisor {
                 start: req.start,
                 request_id: Some(key),
             };
-            return self.enqueue(&plan, &url.clone(), selection, owner, Some(req));
+            return self.enqueue(&plan, &url.clone(), headers.clone(), selection, owner, Some(req));
         }
         self.app.create_for_profile(req, owner.is_some(), owner)
     }

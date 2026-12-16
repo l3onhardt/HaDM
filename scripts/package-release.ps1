@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Assembles the portable Windows x64 哈DM (哈基米 Download Manager) v1.0.0 release directory (including signed CRX3,
+    Assembles the portable Windows x64 哈DM (哈基米 Download Manager) v1.1.0 release directory (including signed CRX3,
     localized MV3 extension, one-click Install-PDM.bat, and optional Inno Setup EXE) and ZIP archive.
     By default runs in clean isolated staging without stopping live PDM processes unless -ForceStop is passed.
 .EXAMPLE
@@ -9,7 +9,7 @@
     powershell -ExecutionPolicy Bypass -File E:\PDM\scripts\package-release.ps1 -DeployAndRegister -ForceStop
 #>
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.1.0',
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$InstallerOnly,
     [switch]$DeployAndRegister,
@@ -96,7 +96,7 @@ try {
     # 4. Copy built Chromium MV3 browser extension (including _locales/zh_CN and _locales/en)
     $ExtTargetDir = Join-Path $StageDir 'browser-extension'
     Copy-Item -LiteralPath $ExtDistDir -Destination $ExtTargetDir -Recurse -Force
-    if (Get-ChildItem -LiteralPath $ExtTargetDir -Recurse -File -Include '*.pem','*.key','*.pfx','*.env') {
+    if (Get-ChildItem -LiteralPath $ExtTargetDir -Recurse -File | Where-Object { $_.Extension -in '.pem', '.key', '.pfx', '.env' }) {
         throw 'Unexpected private files in extension bundle'
     }
     if ($InstallerOnly) {

@@ -23,7 +23,7 @@ use pdm_storage::db::{
     IdempotencyCheck, IdempotencyRecord as DbIdempotencyRecord, NewTask, PrepareHandoff,
     SecretBytes, TaskPatch, TaskQuery, TaskRecord, TaskSort,
 };
-use pdm_storage::platform::file_identity_from_path;
+use pdm_storage::platform::{OwnedPath, FileIdentity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
@@ -139,6 +139,12 @@ impl From<DbError> for ApiError {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredSourceSecret {
     #[serde(default)]
+    pub original_scope: Option<String>,
+    #[serde(default)]
+    pub confirm_sample_resume: bool,
+    #[serde(default)]
+    pub chunk_sha256: Vec<String>,
+    #[serde(default)]
     pub resolved: Option<Box<pdm_ipc::ResolvedSource>>,
     pub url: String,
     #[serde(default)]
@@ -219,6 +225,8 @@ pub struct LiveTaskTelemetry {
     pub workers: Vec<WireWorker>,
     pub segment_map: Option<String>,
     pub torrent: Option<pdm_ipc::TorrentStats>,
+    // A running transfer can still report its original dispatch options until restarted.
+    sequential_override: Option<bool>,
     pub transient_error: Option<WireError>,
     pub history: VecDeque<SpeedSample>,
 }
@@ -272,6 +280,7 @@ impl Default for ListTasksQuery {
 
 /// Durable SQLite + DPAPI backed daemon state + bounded live telemetry + event broadcaster.
 pub struct DaemonApp {
+    pub(crate) queue_changed: tokio::sync::Notify,
     boot_id: String,
     db: Mutex<DbRepository>,
     rt: RwLock<RuntimeState>,
@@ -307,8 +316,10 @@ impl DaemonApp {
         if repo.get_settings()?.is_none() {
             let defaults = SettingsConfig {
                 default_dir: default_dir.to_string_lossy().into_owned(),
+                strict_http_resume: false,
                 max_tasks: 4,
                 max_connections: 8,
+                max_peers_per_torrent: 60,
                 speed_limit_bps: None,
                 limit_enabled: false,
                 proxy: None,
@@ -353,6 +364,7 @@ impl DaemonApp {
         Ok(Arc::new(Self {
             boot_id,
             db: Mutex::new(repo),
+            queue_changed: Default::default(),
             rt: RwLock::new(rt),
             events_tx,
             shutdown_tx,
@@ -499,6 +511,9 @@ impl DaemonApp {
 
         let meta = serde_json::from_str::<StoredSourceMeta>(&rec.source_json).ok();
         TaskRow {
+            integrity_state: rec.integrity_state.clone(),
+            diagnostic_code: rec.diagnostic_code.clone(),
+            diagnostic_hint: rec.diagnostic_hint.clone(),
             thumbnail_id: meta.as_ref().and_then(|m| m.thumbnail_id.clone()),
             quality_label: meta.and_then(|m| m.quality_label),
             id: rec.id.clone(),
@@ -584,8 +599,10 @@ impl DaemonApp {
             .and_then(|r| serde_json::from_str(&r.value_json).ok())
             .unwrap_or_else(|| SettingsConfig {
                 default_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                strict_http_resume: false,
                 max_tasks: 4,
                 max_connections: 8,
+                max_peers_per_torrent: 60,
                 speed_limit_bps: None,
                 limit_enabled: false,
                 proxy: None,
@@ -695,12 +712,16 @@ impl DaemonApp {
     }
 
     pub fn get_segment_map(&self, id: &str) -> Option<(u64, String)> {
-        let rev = {
-            let db = self.db.lock().unwrap();
-            db.get_task(id).ok().flatten()?.rev.max(1) as u64
+        let rec = self.db.lock().unwrap().get_task(id).ok().flatten()?;
+        let rev = rec.rev.max(1) as u64;
+        let map = if rec.status == TaskStatus::Completed {
+            let size = rec.total_bytes.or(rec.output_bytes)?;
+            let mut overview = pdm_core::SegmentOverview::new(size);
+            overview.mark_completed_span(0, size);
+            overview.encode_base64()
+        } else {
+            self.rt.read().unwrap().live.get(id)?.segment_map.clone()?
         };
-        let rt = self.rt.read().unwrap();
-        let map = rt.live.get(id)?.segment_map.clone()?;
         Some((rev, map))
     }
 
@@ -953,6 +974,16 @@ impl DaemonApp {
                     .collect();
                 let denom = tm.downloaded_bytes.max(rec.done_bytes).max(1) as f64;
                 pdm_ipc::TorrentStats {
+                    trackers_ok: 0,
+                    trackers_total: 0,
+                    dht_active: false,
+                    discovered_peers: 0,
+                    handshaked_peers: 0,
+                    active_downloading_peers: 0,
+                    known_availability_pct: 0,
+                    is_private: tm.is_private,
+                    sequential: tm.sequential,
+
                     info_hash: hex::encode(&tm.info_hash),
                     peers_connected: 0,
                     seeds_connected: 0,
@@ -969,9 +1000,15 @@ impl DaemonApp {
         } else {
             None
         };
-        let torrent = live
-            .and_then(|l| l.torrent.clone())
-            .or(persisted_torrent);
+        let torrent = match (live.and_then(|l| l.torrent.clone()), persisted_torrent) {
+            (Some(mut live), Some(stored)) => {
+                live.files = stored.files;
+                live.sequential = stored.sequential;
+                live.is_private = live.is_private || stored.is_private;
+                Some(live)
+            }
+            (live, stored) => live.or(stored),
+        };
 
         Ok(TaskDetail {
             task: row,
@@ -1005,7 +1042,19 @@ impl DaemonApp {
     ) -> Result<TaskDetail, ApiError> {
         {
             let mut db = self.db.lock().unwrap();
-            db.update_torrent_file_selection(id, selected, sequential)?;
+            if !selected.iter().any(|&value| value) {
+                return Err(ApiError::new(422, "VALIDATION_ERROR", "Select at least one file", false));
+            }
+            if db.get_torrent_metadata(id)?.is_some() {
+                db.update_torrent_file_selection(id, selected, sequential)?;
+            } else {
+                db.save_pending_selection(id, selected, sequential)?;
+            }
+            if let Some(value) = sequential
+                && let Some(live) = self.rt.write().unwrap().live.get_mut(id)
+            {
+                live.sequential_override = Some(value);
+            }
         }
         self.get_task_detail(id)
     }
@@ -1078,6 +1127,26 @@ impl DaemonApp {
             };
         let sha256_bytes = parse_optional_sha256(req.sha256.as_deref())?;
         let is_bt = kind == WireTaskKind::Bittorrent;
+        if !req.chunk_sha256.is_empty() {
+            if is_bt {
+                return Err(ApiError::new(
+                    422,
+                    "VALIDATION_ERROR",
+                    "chunk_sha256 requires an HTTP source",
+                    false,
+                ));
+            }
+            for digest in &req.chunk_sha256 {
+                if digest.len() != 64 || !digest.bytes().all(|v| v.is_ascii_hexdigit()) {
+                    return Err(ApiError::new(
+                        422,
+                        "VALIDATION_ERROR",
+                        "Invalid SHA-256 chunk digest",
+                        false,
+                    ));
+                }
+            }
+        }
         let magnet_hash = if is_bt {
             extract_magnet_info_hash(&url)
         } else {
@@ -1089,6 +1158,10 @@ impl DaemonApp {
             None
         };
 
+        let is_media = req.is_media.unwrap_or(false) || (!is_bt && Url::parse(&url).is_ok_and(|url| {
+            let path = url.path().to_ascii_lowercase();
+            path.ends_with(".m3u8") || path.ends_with(".mpd")
+        }));
         let row = self.insert_task_record(
             Uuid::now_v7().hyphenated().to_string(),
             url,
@@ -1104,7 +1177,7 @@ impl DaemonApp {
             torrent_base64,
             Vec::new(),
             kind,
-            req.is_media.unwrap_or(false),
+            is_media,
             req.filename.or(inferred_name),
             req.directory,
             req.category,
@@ -1113,6 +1186,7 @@ impl DaemonApp {
             req.speed_limit_bps.flatten(),
             req.start.unwrap_or(true),
             sha256_bytes,
+            req.chunk_sha256,
             None,
             None,
             profile.map(String::from),
@@ -1140,6 +1214,7 @@ impl DaemonApp {
                 sequential: false,
             });
         }
+        if is_bt { self.queue_changed.notify_one(); }
         Ok(row)
     }
 
@@ -1281,6 +1356,7 @@ impl DaemonApp {
             req.speed_limit_bps.flatten(),
             req.start.unwrap_or(true),
             sha256_bytes,
+            vec![],
             media,
             resolved,
             submission
@@ -1318,6 +1394,7 @@ impl DaemonApp {
         speed_limit_bps: Option<u64>,
         start: bool,
         expected_sha256: Option<[u8; 32]>,
+        chunk_sha256: Vec<String>,
         media: Option<MediaDetail>,
         resolved: Option<Box<pdm_ipc::ResolvedSource>>,
         profile_id: Option<String>,
@@ -1385,9 +1462,10 @@ impl DaemonApp {
         let dir = directory_opt.unwrap_or_else(|| settings.default_dir.clone());
         let base_final_path = PathBuf::from(&dir).join(&filename);
         // Ensure unique final_path in SQLite when `conflict=rename` (default)
-        let final_path = resolve_unique_db_path(db, &base_final_path);
-        let short_id = &id[..id.len().min(8)];
-        let part_path = format!("{}.{short_id}.pdm.part", final_path.to_string_lossy());
+        let final_path = resolve_unique_db_path(db, &base_final_path)?;
+        let task_id = pdm_core::task::task_id_from_str(&id).map_err(|_| ApiError::invalid_state("Invalid task ID"))?;
+        let part_path = pdm_storage::path_util::task_staging_paths(&final_path, &task_id)
+            .part.to_string_lossy().into_owned();
 
         let header_names = headers
             .as_ref()
@@ -1414,6 +1492,9 @@ impl DaemonApp {
         let source_json = serde_json::to_string(&src_meta).unwrap_or_else(|_| "{}".to_string());
 
         let secret_payload = StoredSourceSecret {
+            original_scope: None,
+            confirm_sample_resume: false,
+            chunk_sha256,
             resolved,
             url,
             method,
@@ -1504,6 +1585,7 @@ impl DaemonApp {
         speed_limit_bps: Option<u64>,
         start: bool,
         expected_sha256: Option<[u8; 32]>,
+        chunk_sha256: Vec<String>,
         media: Option<MediaDetail>,
         resolved: Option<Box<pdm_ipc::ResolvedSource>>,
         profile_id: Option<String>,
@@ -1564,6 +1646,7 @@ impl DaemonApp {
                 speed_limit_bps,
                 start,
                 expected_sha256,
+                chunk_sha256,
                 media,
                 resolved,
                 profile_id,
@@ -1583,6 +1666,7 @@ impl DaemonApp {
             catalog_rev,
             payload: WsEventPayload::TaskCreated(row.clone()),
         });
+        if kind != WireTaskKind::Bittorrent { self.queue_changed.notify_one(); }
         Ok(row)
     }
 
@@ -1657,6 +1741,7 @@ impl DaemonApp {
             catalog_rev,
             payload: WsEventPayload::TaskUpdated(row.clone()),
         });
+        self.queue_changed.notify_one();
         Ok(row)
     }
 
@@ -1676,7 +1761,7 @@ impl DaemonApp {
             let (next, cmd) = match (op, current.status) {
                 ("pause", TaskStatus::Queued) => (TaskStatus::Paused, None),
                 ("pause", TaskStatus::Probing | TaskStatus::Running) => (
-                    TaskStatus::Paused,
+                    TaskStatus::Pausing,
                     Some(TransferCommand::UpdateControl {
                         task_id: id.to_string(),
                         rev: (current.rev + 1) as u64,
@@ -1743,6 +1828,9 @@ impl DaemonApp {
             let meta = db.meta()?;
             if matches!(next, TaskStatus::Paused | TaskStatus::Canceled | TaskStatus::Queued) {
                 let mut rt = self.rt.write().unwrap();
+                if next == TaskStatus::Canceled {
+                    rt.live.remove(id);
+                }
                 if let Some(live) = rt.live.get_mut(id) {
                     live.speed_bps = 0;
                     live.active_connections = 0;
@@ -1774,6 +1862,7 @@ impl DaemonApp {
                 row: row.clone(),
             },
         });
+        self.queue_changed.notify_one();
         Ok(row)
     }
 
@@ -1823,6 +1912,34 @@ impl DaemonApp {
                 return Err(ApiError::invalid_state(
                     "New origin requires explicit POST data",
                 ));
+            }
+            if let Ok(mut old) = Url::parse(&secret.url) {
+                if !same_origin || old.path() != target.path() {
+                    if current.done_bytes > 0
+                        && current.kind == TaskKind::Http
+                        && !current.is_media
+                        && current.expected_sha256.is_none()
+                        && secret.chunk_sha256.is_empty()
+                        && matches!(
+                            current.integrity_state.as_deref(),
+                            Some("unverified" | "sample_matched")
+                        )
+                        && !req.confirm_sample_resume
+                    {
+                        return Err(ApiError::new(
+                            409,
+                            "SOURCE_IDENTITY_UNVERIFIED",
+                            "Confirm sample verification before replacing this source",
+                            false,
+                        ));
+                    }
+                    old.set_query(None);
+                    old.set_fragment(None);
+                    secret.original_scope.get_or_insert_with(|| old.to_string());
+                    secret.confirm_sample_resume = req.confirm_sample_resume;
+                } else if req.confirm_sample_resume {
+                    secret.confirm_sample_resume = true;
+                }
             }
             secret.url.clone_from(&req.source.url);
             secret.method = req.source.method.or(secret.method);
@@ -1923,6 +2040,7 @@ impl DaemonApp {
             catalog_rev,
             payload: WsEventPayload::TaskUpdated(row.clone()),
         });
+        self.queue_changed.notify_one();
         Ok(row)
     }
 
@@ -2151,6 +2269,9 @@ impl DaemonApp {
         let (rev, next, seq, catalog_rev) = {
             let mut db = self.db.lock().unwrap();
             let mut next = Self::load_settings_locked(&db);
+            if let Some(strict) = patch.strict_http_resume {
+                next.strict_http_resume = strict;
+            }
             if let Some(d) = patch.default_dir {
                 next.default_dir = d;
             }
@@ -2164,6 +2285,12 @@ impl DaemonApp {
                     ));
                 }
                 next.max_tasks = mt;
+            }
+            if let Some(limit) = patch.max_peers_per_torrent {
+                if !(1..=1024).contains(&limit) {
+                    return Err(ApiError::new(422, "VALIDATION_ERROR", "max_peers_per_torrent must be 1..=1024", false));
+                }
+                next.max_peers_per_torrent = limit;
             }
             if let Some(mc) = patch.max_connections {
                 if !(1..=32).contains(&mc) {
@@ -2259,6 +2386,7 @@ impl DaemonApp {
             payload: WsEventPayload::SettingsUpdated { rev },
         });
         self.notify_global_limit();
+        self.queue_changed.notify_one();
         Ok(SettingsView { rev, value: next })
     }
 
@@ -2351,7 +2479,37 @@ impl DaemonApp {
                     TaskKind::Bittorrent => Some("bittorrent".to_string()),
                 }
             };
+            let bt = rec.kind == TaskKind::Bittorrent;
+            let (selected_files_mask, sequential, private_torrent) = if bt {
+                match db.torrent_options(&rec.id) {
+                    Ok(options) => options,
+                    Err(e) => { tracing::error!(%e, "failed to read torrent selection"); continue; }
+                }
+            } else { (None, false, false) };
+            let host_profile = Url::parse(&src.url).ok().and_then(|url| {
+                let origin = url.origin().ascii_serialization();
+                db.get_host_profile(&origin, &network_key(&settings))
+                    .ok()
+                    .flatten()
+                    .filter(|record| record.expires_ms > now_ms() as i64)
+                    .map(|record| pdm_ipc::control::HostProfile {
+                        origin,
+                        safe_connections: record.safe_connections,
+                        h2: record.h2,
+                        h3: record.h3,
+                        rtt_ms: record.rtt_ms,
+                        backoff_until_ms: record.backoff_until_ms,
+                    })
+            });
             cmds.push(TransferCommand::StartTask {
+                host_profile,
+                strict_http_resume: settings.strict_http_resume,
+                original_scope: src.original_scope,
+                confirm_sample_resume: src.confirm_sample_resume,
+                chunk_sha256: src.chunk_sha256,
+                expected_sha256: rec.expected_sha256,
+                sequential, selected_files_mask, private_torrent,
+                max_peers_per_torrent: bt.then_some(settings.max_peers_per_torrent),
                 resolved: src.resolved,
                 tool_paths: settings.tool_paths.clone(),
                 task_id: rec.id,
@@ -2371,7 +2529,7 @@ impl DaemonApp {
                 engine_hint,
                 selection: src.selection,
                 priority: rec.priority,
-                max_connections: rec.max_connections.or(Some(settings.max_connections)),
+                max_connections: if bt { None } else { rec.max_connections.or(Some(settings.max_connections)) },
                 speed_limit_bps: rec.speed_limit_bps,
                 proxy: settings.proxy.clone(),
                 global_limit_bps,
@@ -2382,6 +2540,66 @@ impl DaemonApp {
             });
         }
         cmds
+    }
+
+    pub(crate) fn learn_profile(&self, profile: pdm_ipc::control::HostProfile) {
+        let mut db = self.db.lock().unwrap();
+        let network_key = network_key(&Self::load_settings_locked(&db));
+        let now = now_ms() as i64;
+        let previous = db
+            .get_host_profile(&profile.origin, &network_key)
+            .ok()
+            .flatten()
+            .filter(|old| old.expires_ms > now);
+        let backoff = previous
+            .as_ref()
+            .and_then(|p| p.backoff_until_ms)
+            .filter(|until| *until > now);
+        let throttled = profile.backoff_until_ms.is_some_and(|until| until > now);
+        let mut safe = profile.safe_connections.clamp(1, 32);
+        if let Some(old) = &previous {
+            if backoff.is_some() {
+                safe = safe.min(old.safe_connections);
+            } else if !throttled {
+                safe = safe.max(old.safe_connections);
+            }
+        }
+        let record = pdm_storage::db::HostProfileRecord {
+            origin: profile.origin,
+            network_key,
+            safe_connections: safe,
+            h2: profile.h2,
+            h3: profile.h3,
+            rtt_ms: profile.rtt_ms,
+            failures: if throttled {
+                previous.map_or(1, |p| p.failures.saturating_add(1))
+            } else {
+                0
+            },
+            backoff_until_ms: backoff.max(profile.backoff_until_ms),
+            updated_ms: now,
+            expires_ms: now + 86400000,
+        };
+        if let Err(e) = db.upsert_host_profile(&record) {
+            tracing::warn!(%e, "Host profile write failed");
+        }
+    }
+
+    pub(crate) fn record_integrity(
+        &self,
+        id: &str,
+        state: &str,
+        code: Option<&str>,
+        hint: Option<&str>,
+    ) {
+        if let Err(e) = self
+            .db
+            .lock()
+            .unwrap()
+            .record_integrity(id, state, code, hint)
+        {
+            tracing::warn!(%e, "Failed to persist integrity result");
+        }
     }
 
     pub fn mark_task_running(&self, task_id: &str, epoch: u64) -> bool {
@@ -2480,7 +2698,14 @@ impl DaemonApp {
                     }
                 }
             }
-            if let Some(ref ts) = torrent {
+            let mut torrent = torrent;
+            if let Some(ref mut ts) = torrent {
+                if !ts.files.is_empty() && let Ok(hash) = hex::decode(&ts.info_hash)
+                    && let Ok(files) = serde_json::to_string(&ts.files)
+                    && let Err(e) = db.record_torrent_files(&task_id, &hash, &files, ts.is_private) {
+                    tracing::warn!(%e, "cannot persist torrent file list");
+                }
+                ts.files = Vec::new();
                 let _ = db.update_torrent_transfer_totals(&task_id, accepted_bytes, ts.uploaded_bytes);
             }
             let mut rt = self.rt.write().unwrap();
@@ -2508,7 +2733,10 @@ impl DaemonApp {
                 if let Some(ref m) = segment_map_b64 {
                     entry.segment_map = Some(m.clone());
                 }
-                if let Some(ref t) = torrent {
+                if let Some(ref mut t) = torrent {
+                    if let Some(value) = entry.sequential_override {
+                        t.sequential = value;
+                    }
                     entry.torrent = Some(t.clone());
                 }
                 entry.transient_error = transient_error;
@@ -2530,12 +2758,15 @@ impl DaemonApp {
                     entry.total_bytes,
                     entry.fraction_ppm,
                     entry.protocol,
-                    entry.torrent.clone(),
+                    torrent.or_else(|| entry.torrent.clone()),
                 )
             };
             rt.session_rx_bytes = rt.session_rx_bytes.saturating_add(delta);
             let rev = rec.rev.max(1) as u64;
             let progress = TaskProgress {
+                integrity_state: rec.integrity_state.clone(),
+                diagnostic_code: rec.diagnostic_code.clone(),
+                diagnostic_hint: rec.diagnostic_hint.clone(),
                 id: task_id.clone(),
                 rev,
                 done_bytes: accepted_bytes,
@@ -2572,19 +2803,22 @@ impl DaemonApp {
             && matches!(
                 rec.status,
                 TaskStatus::Running
+                    | TaskStatus::Pausing
                     | TaskStatus::Verifying
                     | TaskStatus::Muxing
                     | TaskStatus::Finalizing
             )
         {
-            let _ = db.commit_checkpoint(
+            if let Err(error) = db.commit_checkpoint(
                 task_id,
                 rec.generation,
                 (checkpoint_seq as i64).max(rec.checkpoint_seq + 1),
                 done_bytes,
                 total_bytes,
                 now_ms() as i64,
-            );
+            ) {
+                tracing::error!(task_id, %error, "Failed to persist durable transfer checkpoint");
+            }
         }
     }
 
@@ -2631,6 +2865,22 @@ impl DaemonApp {
         output_bytes: Option<u64>,
         error: Option<WireError>,
     ) {
+        self.finish_with_receipt(task_id, outcome, final_path, output_bytes, error, vec![]);
+    }
+
+    pub(crate) fn finish_with_receipt(
+        &self,
+        task_id: &str,
+        outcome: pdm_ipc::TransferOutcome,
+        final_path: Option<String>,
+        output_bytes: Option<u64>,
+        error: Option<WireError>,
+        receipt: Vec<pdm_ipc::control::OwnedPathRecord>,
+    ) {
+        let owned: Vec<_> = receipt.into_iter().filter_map(|entry| Some(OwnedPath {
+            path: entry.path.into(), directory: entry.directory,
+            identity: FileIdentity::from_bytes(&entry.file_id)?,
+        })).collect();
         let next_status = match outcome {
             pdm_ipc::TransferOutcome::Completed => TaskStatus::Completed,
             pdm_ipc::TransferOutcome::Paused => TaskStatus::Paused,
@@ -2647,6 +2897,7 @@ impl DaemonApp {
             if !matches!(
                 cur.status,
                 TaskStatus::Running
+                    | TaskStatus::Pausing
                     | TaskStatus::Verifying
                     | TaskStatus::Muxing
                     | TaskStatus::Finalizing
@@ -2656,9 +2907,8 @@ impl DaemonApp {
             let from = Self::core_to_wire_status(cur.status);
             let final_file_id_bytes = if next_status == TaskStatus::Completed {
                 let target = final_path.as_deref().unwrap_or(&cur.final_path);
-                file_identity_from_path(Path::new(target))
-                    .ok()
-                    .map(|fid| fid.to_bytes().to_vec())
+                owned.iter().find(|e| !e.directory && e.path == Path::new(target))
+                    .map(|entry| entry.identity.to_bytes().to_vec())
             } else {
                 None
             };
@@ -2671,6 +2921,7 @@ impl DaemonApp {
                 output_bytes,
                 final_file_id_bytes.as_deref(),
                 final_path.as_deref(),
+                &owned,
                 now_ms() as i64,
             );
             let updated = match transition {
@@ -2700,17 +2951,9 @@ impl DaemonApp {
                 has_hmac_key: true,
             });
             let mut rt = self.rt.write().unwrap();
-            if let Some(live) = rt.live.get_mut(task_id) {
-                live.speed_bps = 0;
-                live.active_connections = 0;
-                live.workers.clear();
-                live.transient_error = None;
-                if let Some(out_len) = output_bytes {
-                    live.done_bytes = out_len;
-                    live.total_bytes = Some(out_len);
-                    live.fraction_ppm = Some(1_000_000);
-                }
-            }
+            // Paused rows must also reflect the durable checkpoint, not the
+            // last speculative progress sample.
+            rt.live.remove(task_id);
             let row = Self::record_to_row(&updated, rt.live.get(task_id));
             let payload = match updated.status {
                 TaskStatus::Completed => WsEventPayload::TaskCompleted(row),
@@ -2728,6 +2971,7 @@ impl DaemonApp {
             )
         };
 
+        self.queue_changed.notify_one();
         let _ = self.events_tx.send(event.0);
         let _ = self.events_tx.send(event.1);
     }
@@ -2917,6 +3161,7 @@ impl DaemonApp {
                         None,
                         true,
                         None,
+                        vec![],
                         None,
                         None,
                         Some(profile_id.to_owned()),
@@ -2942,6 +3187,7 @@ impl DaemonApp {
         };
 
         if let Some(ev) = created_event {
+            self.queue_changed.notify_one();
             let _ = self.events_tx.send(ev);
         }
         Ok(state_payload)
@@ -3018,6 +3264,12 @@ impl StateStore for DaemonApp {
     }
 }
 
+fn network_key(settings: &SettingsConfig) -> Vec<u8> {
+    settings.proxy.as_ref().map_or_else(|| b"direct".to_vec(), |proxy| {
+        Sha256::digest(serde_json::to_vec(proxy).unwrap_or_default()).to_vec()
+    })
+}
+
 fn parse_optional_sha256(hex_str: Option<&str>) -> Result<Option<[u8; 32]>, ApiError> {
     let Some(s) = hex_str else {
         return Ok(None);
@@ -3041,37 +3293,14 @@ fn parse_optional_sha256(hex_str: Option<&str>) -> Result<Option<[u8; 32]>, ApiE
     Ok(Some(arr))
 }
 
-fn resolve_unique_db_path(db: &DbRepository, desired: &Path) -> PathBuf {
-    let existing_keys: std::collections::HashSet<String> = db
-        .list_tasks(&TaskQuery {
-            limit: 500,
-            ..TaskQuery::default()
-        })
-        .map(|p| p.items.into_iter().map(|r| r.path_key).collect())
-        .unwrap_or_default();
-
-    let norm = pdm_storage::path_util::normalize_path_key(desired);
-    if !existing_keys.contains(&norm) {
-        return desired.to_path_buf();
-    }
-    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
-    let stem = desired
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download");
-    let ext = desired.extension().and_then(|s| s.to_str());
-    for n in 1..=9999 {
-        let candidate_name = match ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
-        };
-        let candidate = parent.join(candidate_name);
-        let key = pdm_storage::path_util::normalize_path_key(&candidate);
-        if !existing_keys.contains(&key) {
-            return candidate;
+fn resolve_unique_db_path(db: &DbRepository, desired: &Path) -> Result<PathBuf, ApiError> {
+    for n in 0..=9999 {
+        let path = if n == 0 { desired.to_owned() } else { pdm_storage::path_util::collision_candidate(desired, n) };
+        if !db.path_reserved(&path)? && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(path);
         }
     }
-    desired.to_path_buf()
+    Err(ApiError::invalid_state("No available destination path"))
 }
 
 fn extract_magnet_display_name(uri: &str) -> Option<String> {
@@ -3142,6 +3371,181 @@ fn _keep_imports(_: HttpSource, _: WireSelection) {}
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    #[test]
+    fn exact_path_reservations_and_independent_peer_settings() {
+        let app = DaemonApp::open(None, std::env::temp_dir(), vec![]).unwrap();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let request: CreateTaskRequest = serde_json::from_value(serde_json::json!({
+            "source":{"type":"http","url":"https://example.org/resource"},"start":false,"filename":"one.bin","directory":dir
+        })).unwrap();
+        app.create_task(request.clone(), false).unwrap();
+        for n in 0..501 {
+            let mut other = request.clone();
+            other.filename = Some(format!("other{n}"));
+            app.create_task(other, false).unwrap();
+        }
+        std::fs::write(dir.join("one (1).bin"), b"existing").unwrap();
+        assert_eq!(app.create_task(request, false).unwrap().filename, "one (2).bin");
+        let magnet: CreateTaskRequest = serde_json::from_value(serde_json::json!({
+            "source":{"type":"magnet","uri":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"},"directory":dir
+        })).unwrap();
+        let row = app.create_task(magnet, false).unwrap();
+        app.update_torrent_files(&row.id, &[false, true], Some(true)).unwrap();
+        for limit in [60, 87] {
+            let TransferCommand::StartTask {max_connections, max_peers_per_torrent, selected_files_mask, sequential, ..} = app.dequeue_ready_tasks(1).remove(0) else { panic!() };
+            assert_eq!(max_connections, None);
+            assert_eq!(max_peers_per_torrent, Some(limit));
+            assert_eq!(selected_files_mask, Some(vec![2]));
+            assert!(sequential);
+            app.patch_settings(app.get_settings().rev, SettingsPatch { max_peers_per_torrent: Some(87), ..Default::default() }).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn http_task(app: &DaemonApp, name: &str, priority: i8) -> TaskRow {
+        let req = serde_json::from_value(serde_json::json!({
+            "source":{"type":"http","url":format!("https://example.org/{name}")},
+            "filename":name,"priority":priority
+        }))
+        .unwrap();
+        app.create_task(req, false).unwrap()
+    }
+
+    #[tokio::test]
+    async fn queue_notify_fifo_pausing_checkpoint_and_terminal_eviction() {
+        let app = DaemonApp::open(None, std::env::temp_dir(), vec![]).unwrap();
+        let first = http_task(&app, "first.bin", 0);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            app.queue_changed.notified(),
+        )
+        .await
+        .unwrap();
+        let second = http_task(&app, "second.bin", 0);
+        let high = http_task(&app, "high.bin", 1);
+        let ids: Vec<_> = app
+            .dequeue_ready_tasks(3)
+            .into_iter()
+            .map(|cmd| {
+                let TransferCommand::StartTask { task_id, .. } = cmd else {
+                    panic!()
+                };
+                task_id
+            })
+            .collect();
+        assert_eq!(ids, [&high.id, &first.id, &second.id].map(Clone::clone));
+        let epoch = high.rev + 1;
+        assert!(app.mark_task_running(&high.id, epoch));
+        let pausing = app.transition_task(&high.id, epoch, "pause").unwrap();
+        assert_eq!(pausing.status, WireTaskStatus::Pausing);
+        assert!(
+            app.transition_task(&high.id, pausing.rev, "resume")
+                .is_err()
+        );
+        app.apply_transfer_checkpoint(&high.id, 1, 65536, Some(131072));
+        app.apply_transfer_finished(&high.id, pdm_ipc::TransferOutcome::Paused, None, None, None);
+        let paused = app.get_task_detail(&high.id).unwrap().task;
+        assert_eq!(
+            (paused.status, paused.done_bytes),
+            (WireTaskStatus::Paused, 65536)
+        );
+        let queued = app.transition_task(&high.id, paused.rev, "resume").unwrap();
+        for row in [queued, first, second] {
+            assert!(app.mark_task_running(&row.id, row.rev + 1));
+            app.apply_transfer_progress(
+                row.id.clone(),
+                WireTaskStatus::Running,
+                Some(100000),
+                1000,
+                1,
+                None,
+                None,
+                1,
+                Some("x".repeat(4096)),
+                vec![],
+                None,
+                None,
+            );
+            assert!(app.rt.read().unwrap().live.contains_key(&row.id));
+            if row.id == high.id {
+                app.transition_task(&row.id, row.rev + 1, "cancel").unwrap();
+            } else {
+                let outcome = if row.filename == "first.bin" {
+                    pdm_ipc::TransferOutcome::Completed
+                } else {
+                    pdm_ipc::TransferOutcome::Failed
+                };
+                app.apply_transfer_finished(&row.id, outcome, None, None, None);
+            }
+            assert!(!app.rt.read().unwrap().live.contains_key(&row.id));
+        }
+    }
+
+    #[test]
+    fn host_profiles_round_trip_and_throttle_on_next_dispatch() {
+        let app = DaemonApp::open(None, std::env::temp_dir(), vec![]).unwrap();
+        let mut profile = pdm_ipc::control::HostProfile {
+            origin: "https://example.org".into(),
+            safe_connections: 6,
+            h2: Some(true),
+            h3: Some(false),
+            rtt_ms: Some(18),
+            backoff_until_ms: None,
+        };
+        http_task(&app, "hot.bin", 0);
+        for attempt in 0..2 {
+            if attempt == 1 {
+                profile.safe_connections = 3;
+                profile.backoff_until_ms = Some(now_ms() as i64 + 5000);
+            }
+            app.learn_profile(profile.clone());
+            let TransferCommand::StartTask { host_profile, .. } =
+                app.dequeue_ready_tasks(1).remove(0)
+            else {
+                panic!()
+            };
+            assert_eq!(host_profile, Some(profile.clone()));
+        }
+    }
+
+    #[test]
+    fn media_delete_cleans_owned_target_and_legacy_scratch_only() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let app = DaemonApp::open(None, dir.clone(), vec![]).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "source":{"type":"http","url":"https://cdn.example.org/a.m3u8"},"manifest_format":"hls",
+            "start":false,"filename":"movie.mp4"
+        }))
+        .unwrap();
+        let row = app.create_media_task(request, false).unwrap();
+        let id = pdm_core::task::task_id_from_str(&row.id).unwrap();
+        let root = dir.join(".pdm-staging");
+        let cache = pdm_core::storage::prepare_media_staging(&root, id).unwrap();
+        let staged = app
+            .db
+            .lock()
+            .unwrap()
+            .get_task(&row.id)
+            .unwrap()
+            .unwrap()
+            .staging_path
+            .unwrap();
+        assert_eq!(cache, PathBuf::from(staged));
+        let sibling = root.join("keep.txt");
+        std::fs::write(&sibling, b"unrelated").unwrap();
+        std::fs::write(cache.join("part"), b"part").unwrap();
+        let legacy = std::env::temp_dir()
+            .join("pdm-scratch")
+            .join(format!("pdm-media-{}", hex::encode(id)));
+        std::fs::create_dir_all(legacy.join("tracks")).unwrap();
+        std::fs::write(legacy.join("tracks/seg_000000.part"), b"part").unwrap();
+        app.delete_task(&row.id, row.rev, false).unwrap();
+        assert!(!cache.exists() && !legacy.exists());
+        assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn old_connection_cannot_disconnect_new_hello() {
         let app = DaemonApp::open(None, std::env::temp_dir(), vec![]).unwrap();

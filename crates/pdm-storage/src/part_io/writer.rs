@@ -67,6 +67,7 @@ enum WorkerCmd {
         key: u64,
         ack: oneshot::Sender<Result<(), Fault>>,
     },
+    Discard { key: u64, ack: std::sync::mpsc::Sender<()> },
     Shutdown,
 }
 
@@ -333,6 +334,13 @@ impl DiskWriterPool {
             .map_err(|_| Fault::storage_error("disk writer terminated during flush", false))?
     }
 
+    /// Drop any uncommitted tail and release the worker handle before a retry opens this path.
+    pub(crate) fn discard(&self, key: u64) {
+        let (ack, done) = std::sync::mpsc::channel();
+        self.shard_for(key).push(WorkerCmd::Discard { key, ack });
+        let _ = done.recv();
+    }
+
     /// Drains, flushes, and drops the worker's `Arc<File>` handle so zero handles remain open
     /// prior to atomic publication rename (`MoveFileExW`) or external muxer handoff.
     pub async fn close_file(&self, key: u64) -> Result<(), Fault> {
@@ -431,6 +439,10 @@ fn worker_loop(shard: Arc<ShardQueue>, cfg: DiskWriterConfig) {
                     None => Ok(()),
                 };
                 let _ = ack.send(res);
+            }
+            Some(WorkerCmd::Discard { key, ack }) => {
+                files.remove(&key);
+                let _ = ack.send(());
             }
             Some(WorkerCmd::Shutdown) => {
                 for (_, mut fc) in files.drain() {

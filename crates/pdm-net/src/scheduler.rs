@@ -327,6 +327,12 @@ impl RangeScheduler {
     }
 
     /// Registers a worker slot if not already present.
+    pub(crate) fn seed_rtt(&mut self, slot: u8, ms: u64) {
+        if let Some(worker) = self.workers.get_mut(&slot) {
+            worker.rtt_ewma_ms = ms.clamp(1, 10000) as f64;
+        }
+    }
+
     pub fn ensure_worker(&mut self, slot: u8, now: Instant) {
         self.workers.entry(slot).or_insert_with(|| {
             WorkerPlan::new(
@@ -415,11 +421,15 @@ impl RangeScheduler {
         let len = range.end - range.start;
         // Partition large unassigned runs across `target_concurrency` planned spans
         // while keeping each span large enough for adaptive windows & future work-stealing.
-        let desired_slices = self.target_concurrency.max(1) as u64;
-        let min_span_units = (self.config.min_split_bytes / self.config.unit_bytes).max(1);
+        let assigned = self
+            .workers
+            .values()
+            .filter(|worker| worker.active_lease.is_some())
+            .count();
+        let desired_slices = self.target_concurrency.saturating_sub(assigned).max(1) as u64;
 
-        if len > min_span_units * 2 && desired_slices > 1 {
-            let take = (len / desired_slices).max(min_span_units * 2).min(len);
+        if len >= 2 && desired_slices > 1 {
+            let take = (len / desired_slices).max(1);
             if take < len {
                 self.unassigned.push_front((range.start + take)..range.end);
                 return Some(range.start..(range.start + take));

@@ -11,6 +11,16 @@ use crate::wire::{
 /// Maximum control-pipe frame size (`2 MiB`).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostProfile {
+    pub origin: String,
+    pub safe_connections: u8,
+    pub h2: Option<bool>,
+    pub h3: Option<bool>,
+    pub rtt_ms: Option<u64>,
+    pub backoff_until_ms: Option<i64>,
+}
+
 /// Initial authentication handshake sent by `pdm-transfer` upon connecting to `.ctl`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferHandshake {
@@ -51,11 +61,31 @@ pub enum TransferCommand {
     },
     StartTask {
         #[serde(default)]
+        host_profile: Option<HostProfile>,
+        #[serde(default)]
+        strict_http_resume: bool,
+        #[serde(default)]
+        original_scope: Option<String>,
+        #[serde(default)]
+        confirm_sample_resume: bool,
+        #[serde(default)]
+        chunk_sha256: Vec<String>,
+        #[serde(default)]
         resolved: Option<Box<crate::ResolvedSource>>,
         #[serde(default)]
         tool_paths: crate::ToolPaths,
         task_id: String,
         epoch: u64,
+        #[serde(default)]
+        expected_sha256: Option<[u8;32]>,
+        #[serde(default)]
+        selected_files_mask: Option<Vec<u8>>,
+        #[serde(default)]
+        private_torrent: bool,
+        #[serde(default)]
+        sequential: bool,
+        #[serde(default)]
+        max_peers_per_torrent: Option<u16>,
         uri: String,
         method: Option<WireHttpMethod>,
         headers: Option<Box<WireHeaders>>,
@@ -114,10 +144,24 @@ pub enum TransferIntent {
     Cancel,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OwnedPathRecord {
+    pub path: String,
+    pub file_id: [u8;24],
+    pub directory: bool,
+}
+
 /// Telemetry & lifecycle event sent from `pdm-transfer` -> `pdm-daemon`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum TransferEvent {
+    /// Contiguous chunks directly preceding the associated Progress or Finished frame.
+    FileBatch {
+        task_id: String,
+        epoch: u64,
+        files: Vec<crate::TorrentFileEntry>,
+        owned: Vec<OwnedPathRecord>,
+    },
     ResolveResult {
         request_id: String,
         result: Result<Box<crate::MediaPlan>, WireError>,
@@ -135,7 +179,18 @@ pub enum TransferEvent {
         task_id: String,
         epoch: u64,
     },
+    Profile {
+        task_id: String,
+        epoch: u64,
+        profile: HostProfile,
+    },
     Progress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrity_state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostic_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostic_hint: Option<String>,
         task_id: String,
         epoch: u64,
         seq: u64,
@@ -168,6 +223,8 @@ pub enum TransferEvent {
         muxer: Option<String>,
     },
     Finished {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owned: Vec<OwnedPathRecord>,
         task_id: String,
         epoch: u64,
         outcome: TransferOutcome,

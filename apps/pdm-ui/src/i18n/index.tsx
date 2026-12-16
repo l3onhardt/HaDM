@@ -9,6 +9,9 @@ type Slots<S extends string> = S extends `${string}{${infer Key}}${infer Rest}` 
 type Args<K extends MessageKey> = [Slots<typeof zhCN[K]>] extends [never] ? [] : [Record<Slots<typeof zhCN[K]>, string | number>];
 
 const errors: Record<string, MessageKey> = {
+  HASH_MISMATCH: 'mismatch', VERIFICATION_INCONCLUSIVE: 'inconclusive',
+  SOURCE_IDENTITY_UNVERIFIED: 'identityUnverified', SOURCE_CHANGED: 'sourceChanged',
+  RESUME_UNSAFE: 'resumeUnsafe', TRACKER_FAILED: 'trackerFailed', NO_PEERS: 'noPeers',
   AUTH_EXPIRED: 'expiredUrl', MEDIA_URL_EXPIRED: 'expiredUrl', HTTP_FORBIDDEN: 'login', LOGIN_REQUIRED: 'login', AUTH_REQUIRED: 'login',
   UNSUPPORTED_ENCRYPTION: 'drm', UNSUPPORTED_LIVE: 'live', INVALID_TRACK_SELECTION: 'invalidTrack',
   RESOLUTION_EXPIRED: 'invalidTrack', MANIFEST_CHANGED: 'invalidTrack', RANGE_UNSUPPORTED: 'range',

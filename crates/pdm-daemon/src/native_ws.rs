@@ -488,6 +488,7 @@ async fn dispatch_native(
             let mut task_ids = Vec::with_capacity(batch.items.len());
             for item in batch.items {
                 let req = CreateTaskRequest {
+                    chunk_sha256: vec![],
                     source: item.source,
                     filename: item.filename.or(item.page_title),
                     directory: None,

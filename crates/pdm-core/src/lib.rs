@@ -19,7 +19,7 @@ pub use engine::{
 pub use error::{Fault, Op};
 pub use limiter::TokenBucket;
 pub use progress::{
-    ProgressSnapshot, SegmentLaneMap, TorrentFileEntry, TorrentStats, WorkerTelemetry,
+    IntegrityState, ProgressSnapshot, SegmentLaneMap, TorrentFileEntry, TorrentStats, WorkerTelemetry,
 };
 pub use segment_map::{
     SEGMENT_MAP_BASE64_LEN, SEGMENT_MAP_BINS, SEGMENT_MAP_BYTES, SEGMENT_MAP_MAX_WORKERS,

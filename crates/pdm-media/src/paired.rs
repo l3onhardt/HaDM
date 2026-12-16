@@ -31,7 +31,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::downloader::staging_dir_for_task;
+use crate::downloader::{backoff_delay, is_completed_part, write_file_atomic, UsefulRate};
 use crate::fmp4_mux::is_fmp4_file;
 use crate::model::{ContainerFormat, SegmentContainer, TrackRole};
 use crate::muxer::{DEFAULT_MUX_TIMEOUT, MuxBackend, MuxInput, MuxRequest, run_lossless_mux};
@@ -403,7 +403,7 @@ struct PairedProgress {
     wire_bytes: u64,
     total_bytes: Option<u64>,
     workers: HashMap<u8, WorkerTelemetry>,
-    started_at: Instant,
+    rate: UsefulRate,
     protocol: String,
 }
 
@@ -415,9 +415,8 @@ impl PairedProgress {
         seq: u64,
         status: TaskStatus,
     ) -> ProgressSnapshot {
-        let elapsed_ms = self.started_at.elapsed().as_millis().max(1) as u64;
         let useful_bps = if status == TaskStatus::Running {
-            (u128::from(self.accepted_bytes) * 1_000 / u128::from(elapsed_ms)) as u64
+            self.rate.bps()
         } else {
             0
         };
@@ -434,6 +433,9 @@ impl PairedProgress {
         workers.sort_by_key(|w| w.slot);
 
         ProgressSnapshot {
+            integrity_state: None,
+            diagnostic_code: None,
+            diagnostic_hint: None,
             id: task_id,
             epoch,
             seq,
@@ -472,18 +474,9 @@ pub async fn download_and_mux_paired(
         _ => None,
     };
 
-    let staging_dir = staging_dir_for_task(&cfg.scratch_root, cfg.task_id);
-    let identity = format!(
-        "{}\0{}\0{:?}\0{:?}\0{}",
-        video_url,
-        spec.audio_url.as_deref().unwrap_or_default(),
-        spec.video_size,
-        spec.audio_size,
-        cfg.chunk_bytes
-    );
-    let paired_dir = staging_dir
-        .join("paired")
-        .join(hex::encode(Sha256::digest(identity)));
+    let staging_dir = pdm_core::storage::prepare_media_staging(&cfg.scratch_root, cfg.task_id)
+        .map_err(|e| Fault::storage_error(e.to_string(), false))?;
+    let paired_dir = staging_dir.join("paired-v2");
     tokio::fs::create_dir_all(&paired_dir).await.map_err(|e| {
         Fault::storage_error(format!("Failed to create paired staging dir: {e}"), false)
     })?;
@@ -538,14 +531,19 @@ pub async fn download_and_mux_paired(
         let (total_bytes, strategy, content_type) =
             probe_direct_stream(&url, hint_size, &headers, transport.as_ref()).await?;
 
-        let chunk_dir = paired_dir.join(format!(
-            "s{idx}_{label}_{}",
-            total_bytes.unwrap_or_default()
+        let format_id = url
+            .query_pairs()
+            .find(|(key, _)| key == "itag")
+            .map(|(_, val)| val.into_owned());
+        let key = Sha256::digest(format!(
+            "{label}|{}|{format_id:?}|{total_bytes:?}|{chunk_size}",
+            url.path()
         ));
+        let chunk_dir = paired_dir.join(hex::encode(key));
         tokio::fs::create_dir_all(&chunk_dir).await.map_err(|e| {
             Fault::storage_error(format!("Failed to create stream chunk dir: {e}"), false)
         })?;
-        let staged_file = paired_dir.join(format!("track_{idx}_{label}.bin"));
+        let staged_file = chunk_dir.join(format!("track_{idx}_{label}.bin"));
 
         let mut chunks = Vec::new();
         if let Some(total) = total_bytes
@@ -564,7 +562,7 @@ pub async fn download_and_mux_paired(
                     chunk_idx: c_idx,
                     start: off,
                     end_inclusive: end_incl,
-                    part_path: chunk_dir.join(format!("chunk_{c_idx:06}.part")),
+                    part_path: chunk_dir.join(format!("chunk_{c_idx:06}_{off}_{end_incl}.part")),
                 });
                 off = end_incl.saturating_add(1);
                 c_idx += 1;
@@ -607,7 +605,7 @@ pub async fn download_and_mux_paired(
         wire_bytes: 0,
         total_bytes: combined_known_total,
         workers: HashMap::new(),
-        started_at: Instant::now(),
+        rate: UsefulRate::new(),
         protocol: "h2".to_string(),
     };
 
@@ -618,9 +616,11 @@ pub async fn download_and_mux_paired(
     for (s_idx, plan) in plans.iter().enumerate() {
         let mut q = VecDeque::new();
         if let Ok(metadata) = tokio::fs::metadata(&plan.staged_file).await
+            && plan.chunks.is_empty()
             && metadata.is_file()
             && metadata.len() > 0
             && plan.total_bytes == Some(metadata.len())
+            && is_completed_part(&plan.staged_file).await
         {
             let len = metadata.len();
             plan.single_stream_done.store(true, Ordering::Release);
@@ -636,6 +636,7 @@ pub async fn download_and_mux_paired(
                 let expected = chunk.end_inclusive - chunk.start + 1;
                 if let Ok(meta) = tokio::fs::metadata(&chunk.part_path).await
                     && meta.is_file()
+                    && is_completed_part(&chunk.part_path).await
                     && meta.len() == expected
                 {
                     prog_init.accepted_bytes = prog_init.accepted_bytes.saturating_add(expected);
@@ -666,6 +667,7 @@ pub async fn download_and_mux_paired(
     }
 
     let seq_counter = Arc::new(AtomicU64::new(1));
+    prog_init.rate = UsefulRate::new();
     let progress = Arc::new(Mutex::new(prog_init));
     {
         let p = progress.lock().await;
@@ -685,7 +687,7 @@ pub async fn download_and_mux_paired(
     let total_chunk_items = { queue.lock().await.len() };
     if total_chunk_items > 0 {
         let worker_count = cfg.concurrency.clamp(1, 16).min(total_chunk_items);
-        let mut handles = Vec::with_capacity(worker_count);
+        let mut handles = tokio::task::JoinSet::new();
 
         for slot in 0..worker_count {
             let slot_u8 = slot as u8;
@@ -700,7 +702,7 @@ pub async fn download_and_mux_paired(
             let epoch = cfg.epoch;
             let seq_c = seq_counter.clone();
 
-            handles.push(tokio::spawn(async move {
+            handles.spawn(async move {
                 loop {
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -785,6 +787,7 @@ pub async fn download_and_mux_paired(
                                 p.overview.mark_completed_span(g_start, g_end);
                                 p.overview.set_worker_cursor(slot_u8, Some(g_end));
                                 p.accepted_bytes = p.accepted_bytes.saturating_add(expected_len);
+                                p.rate.received(expected_len);
                                 p.wire_bytes = p.wire_bytes.saturating_add(expected_len);
                                 if let Some(w) = p.workers.get_mut(&slot_u8) {
                                     w.rtt_ms = Some(rtt_ms);
@@ -822,11 +825,11 @@ pub async fn download_and_mux_paired(
                 let mut p = prog.lock().await;
                 p.overview.set_worker_cursor(slot_u8, None);
                 p.workers.remove(&slot_u8);
-            }));
+            });
         }
 
-        for handle in handles {
-            let _ = handle.await;
+        while let Some(result) = handles.join_next().await {
+            result.map_err(|e| Fault::new("UPSTREAM_ERROR", e.to_string(), true))?;
         }
     }
 
@@ -845,7 +848,7 @@ pub async fn download_and_mux_paired(
         std::mem::take(&mut *g)
     };
     if !to_single.is_empty() {
-        let mut single_handles = Vec::with_capacity(to_single.len());
+        let mut single_handles = tokio::task::JoinSet::new();
         for (slot_idx, s_idx) in to_single.into_iter().enumerate() {
             let plan = plans_arc[s_idx].clone();
             let h = host.clone();
@@ -854,7 +857,7 @@ pub async fn download_and_mux_paired(
             let epoch = cfg.epoch;
             let seq_c = seq_counter.clone();
 
-            single_handles.push(tokio::spawn(async move {
+            single_handles.spawn(async move {
                 let fallback_url = if is_googlevideo_url(&plan.url) {
                     strip_googlevideo_range_params(&plan.url)
                 } else {
@@ -878,11 +881,11 @@ pub async fn download_and_mux_paired(
                 .await?;
                 plan.single_stream_done.store(true, Ordering::Release);
                 Ok::<(), Fault>(())
-            }));
+            });
         }
 
-        for handle in single_handles {
-            match handle.await {
+        while let Some(result) = single_handles.join_next().await {
+            match result {
                 Ok(Ok(())) => {}
                 Ok(Err(fault)) => {
                     if fault.code != "PAUSED" && fault.code != "CANCELED" {
@@ -1242,8 +1245,10 @@ async fn fetch_paired_chunk(
                     return Ok(ChunkFetch::FallbackToSingleStream);
                 }
                 if (status == 429 || status >= 500) && attempt < MAX_CHUNK_RETRIES {
+                    let hint = pdm_net::parse_retry_after(&resp.headers)
+                        .map(|d| d.as_millis().min(30000) as u64);
                     attempt += 1;
-                    tokio::time::sleep(backoff_delay(attempt, None)).await;
+                    tokio::time::sleep(backoff_delay(attempt, hint)).await;
                     continue;
                 }
                 return Err(Fault::new(
@@ -1346,6 +1351,7 @@ async fn fetch_single_stream(
         .await
         .map_err(storage_error)?;
     let mut stream_pos: u64 = 0;
+    let mut digest = Sha256::new();
     let host_str = url.host_str().unwrap_or("media.local").to_string();
 
     while let Some(chunk) = resp.body.next_chunk().await? {
@@ -1368,6 +1374,7 @@ async fn fetch_single_stream(
             ));
         }
         out.write_all(&chunk).await.map_err(storage_error)?;
+        digest.update(&chunk);
 
         let g_start = overview_offset.saturating_add(stream_pos);
         let g_end = g_start.saturating_add(len);
@@ -1379,6 +1386,7 @@ async fn fetch_single_stream(
             p.overview.mark_completed_span(g_start, g_end);
             p.overview.set_worker_cursor(slot, Some(g_end));
             p.accepted_bytes = p.accepted_bytes.saturating_add(len);
+            p.rate.received(len);
             p.wire_bytes = p.wire_bytes.saturating_add(len);
             p.workers.insert(
                 slot,
@@ -1412,6 +1420,9 @@ async fn fetch_single_stream(
     out.flush().await.map_err(storage_error)?;
     drop(out);
     tokio::fs::rename(temporary, destination)
+        .await
+        .map_err(storage_error)?;
+    tokio::fs::write(destination.with_extension("sha256"), digest.finalize())
         .await
         .map_err(storage_error)
 }
@@ -1479,33 +1490,4 @@ async fn record_error(stop: &AtomicBool, err_slot: &Mutex<Option<Fault>>, err: F
     if guard.is_none() {
         *guard = Some(err);
     }
-}
-
-async fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), Fault> {
-    let tmp_name = format!(
-        ".{}.tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "part".to_string())
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut f = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
-        Fault::storage_error(format!("Failed creating temp chunk part: {e}"), false)
-    })?;
-    f.write_all(data).await.map_err(|e| {
-        Fault::storage_error(format!("Failed writing temp chunk part: {e}"), false)
-    })?;
-    f.flush().await.map_err(|e| {
-        Fault::storage_error(format!("Failed flushing temp chunk part: {e}"), false)
-    })?;
-    drop(f);
-    tokio::fs::rename(&tmp_path, path).await.map_err(|e| {
-        Fault::storage_error(format!("Failed committing staged chunk part: {e}"), false)
-    })?;
-    Ok(())
-}
-
-fn backoff_delay(attempt: u32, hint_ms: Option<u64>) -> Duration {
-    let base_ms = 150u64.saturating_mul(1u64 << attempt.min(5));
-    Duration::from_millis(hint_ms.unwrap_or(base_ms).min(5_000))
 }

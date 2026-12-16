@@ -72,10 +72,10 @@ export function SettingsView({ store }: { store: PdmStore }) {
     const path = value.trim() || null;
     if (paths[key] !== path) void patch({ tool_paths: { ...paths, [key]: path }, ...(key === 'ffmpeg_path' ? { ffmpeg_path: path } : {}) });
   }
-  const numberSetting = (key: 'max_tasks' | 'max_connections', label: string, max: number) => <Field label={label}>
-    <input key={settings[key]} type="number" min="1" max={max} required defaultValue={settings[key]}
+  const numberSetting = (key: 'max_tasks' | 'max_connections' | 'max_peers_per_torrent', label: string, max: number, min = 1) => <Field label={label}>
+    <input key={settings[key]} type="number" min={min} max={max} required defaultValue={settings[key] ?? 60}
       onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }} onBlur={e => {
-        if (!e.target.validity.valid) e.target.value = String(settings[key]);
+        if (!e.target.validity.valid) e.target.value = String(settings[key] ?? 60);
         else if (e.target.valueAsNumber !== settings[key]) void patch({ [key]: e.target.valueAsNumber });
       }} />
   </Field>;
@@ -91,6 +91,7 @@ export function SettingsView({ store }: { store: PdmStore }) {
           onCommit={path => { setDirectory(undefined); if (path && path !== settings.default_dir) void patch({ default_dir: path }); }} />
         {numberSetting('max_tasks', t('maxTasks'), 64)}
         {numberSetting('max_connections', t('maxConnections'), 32)}
+        {numberSetting('max_peers_per_torrent', t('maxPeers'), 200, 10)}
         <Choice label={t('clipboard')} value={settings.clipboard_mode ?? 'off'} options={[
           ['off', t('off')], ['smart', t('smart')], ['background', t('background')],
         ]} change={clipboard_mode => patch({ clipboard_mode })} />
@@ -124,8 +125,9 @@ export function SettingsView({ store }: { store: PdmStore }) {
           ['comfortable', t('comfortable')], ['compact', t('compact')],
         ]} change={setDensity} />
       </section>
-      <section className="panel">
+      <section id="advanced" className="panel">
         <h2>{t('advanced')}</h2>
+        <Toggle label={t('strictResume')} value={settings.strict_http_resume ?? false} change={strict_http_resume => patch({ strict_http_resume })} />
         <Toggle label="HTTP/3" value={settings.http3_enabled ?? true} change={http3_enabled => patch({ http3_enabled })} />
         <Choice label={t('tls')} value={settings.tls_profile ?? 'native'} options={[
           ['native', t('native')], ['chrome131', 'Chrome 131'], ['edge131', 'Edge 131'], ['safari18', 'Safari 18'],
@@ -152,7 +154,7 @@ export function SettingsView({ store }: { store: PdmStore }) {
           <div className="flex flex-wrap items-baseline gap-2">
             <h2 className="text-title2">{t('brandShort')}</h2>
             <span className="text-meta font-medium text-fg-secondary">{t('brandFull')}</span>
-            <span className="text-meta text-fg-tertiary">v1.0.0</span>
+            <span className="text-meta text-fg-tertiary">v1.1.0</span>
           </div>
           <p className="mt-0.5 text-meta text-fg-secondary">{t('brandTagline')}</p>
         </div>

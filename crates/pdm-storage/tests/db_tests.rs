@@ -65,7 +65,7 @@ fn sample_new_task(dir: &std::path::Path, filename: &str, status: TaskStatus) ->
 }
 
 #[test]
-fn schema_pragmas_and_all_13_strict_tables_verified_on_disk() {
+fn schema_pragmas_and_all_14_strict_tables_verified_on_disk() {
     let dir = temp_dir("schema");
     let db_path = dir.join("pdm.sqlite3");
     let repo = DbRepository::open(&db_path).expect("open db");
@@ -119,6 +119,7 @@ fn schema_pragmas_and_all_13_strict_tables_verified_on_disk() {
             "meta",
             "rules",
             "settings",
+            "task_files",
             "task_segments",
             "tasks",
             "torrent_metadata",
@@ -986,7 +987,7 @@ fn v1_to_v2_schema_migration_backup_and_phase3_settings_persistence() {
         .connection()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 2);
+    assert_eq!(ver, MAX_SUPPORTED_SCHEMA_VERSION);
     assert!(
         dir.join("pdm.sqlite3.bak.v1").exists(),
         "v1 backup snapshot must be created prior to upgrading"
@@ -1042,4 +1043,29 @@ fn v1_to_v2_schema_migration_backup_and_phase3_settings_persistence() {
     assert_eq!(s_reopen, s3);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unowned_directory_and_files_survive_delete_replay() {
+    let dir = temp_dir("protected");
+    let mut repo = DbRepository::open_in_memory().unwrap();
+    for name in ["directory", "foreign.bin"] {
+        let task = repo.create_task(sample_new_task(&dir, name, TaskStatus::Paused)).unwrap();
+        let mut path = PathBuf::from(&task.final_path);
+        if name == "directory" {
+            fs::create_dir(&path).unwrap();
+            path.push("user.txt");
+        }
+        fs::write(&path, b"external").unwrap();
+        fs::write(&task.part_path, b"also external").unwrap();
+        let op = FileOpRecord {task_id: task.id.clone(), op: FileOpKind::Delete, delete_file: true,
+            expected_file_id: None, created_ms: 10, error_json: None};
+        repo.record_file_op(&op).unwrap();
+        repo.replay_delete_file_op(&pdm_storage::db::PendingFileOp {op, task_status: task.status,
+            final_path: task.final_path, part_path: task.part_path.clone()}).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"external");
+        assert_eq!(fs::read(task.part_path).unwrap(), b"also external");
+        assert!(repo.get_task(&task.id).unwrap().is_none());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

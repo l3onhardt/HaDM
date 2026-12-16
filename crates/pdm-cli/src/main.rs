@@ -133,6 +133,7 @@ async fn main() -> Result<()> {
         } => {
             let source = parse_cli_source(url)?;
             let req = CreateTaskRequest {
+                chunk_sha256: vec![],
                 source,
                 filename,
                 directory: dir,

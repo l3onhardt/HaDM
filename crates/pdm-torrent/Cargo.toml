@@ -9,6 +9,7 @@ license.workspace = true
 bytes.workspace = true
 hex.workspace = true
 pdm-core.workspace = true
+pdm-storage = { workspace = true, features = ["part-io"] }
 percent-encoding.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -20,6 +21,4 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs"] }
 tracing.workspace = true
 url.workspace = true
-
-[dev-dependencies]
 sha2.workspace = true

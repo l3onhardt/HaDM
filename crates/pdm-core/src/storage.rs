@@ -137,8 +137,31 @@ pub struct Ledger {
     pub eof: Option<u64>,
 }
 
-/// Storage factory opened per transfer task.
+/// Resource validators change independently of the task's on-disk namespace.
+#[derive(Clone, Debug)]
+pub struct StoreRequest {
+    pub resume_policy: Option<ResumePolicy>,
+    pub task_id: TaskId,
+    pub execution_epoch: u64,
+    pub resource_identity: Vec<u8>,
+    pub expected_sha256: Option<[u8; 32]>,
+    pub directory_root: Option<PathBuf>,
+}
+
+/// How to match a previously committed file to the current resource.
+#[derive(Clone, Debug)]
+pub struct ResumePolicy {
+    pub strong: bool,
+    pub legacy_identity: Option<Vec<u8>>,
+    /// A weak checkpoint may only be rebound after the caller verifies durable samples.
+    pub confirm_sample_resume: bool,
+}
+
 pub trait Store: Send + Sync {
+    fn open_for_task(&self, request: StoreRequest, layout: Layout) -> Op<'_, Arc<dyn Sink>> {
+        self.open(request.resource_identity, layout)
+    }
+
     fn open(&self, key: Vec<u8>, layout: Layout) -> Op<'_, Arc<dyn Sink>>;
 }
 
@@ -158,4 +181,43 @@ pub trait Sink: Send + Sync {
         Ok(())
     }
     fn publish(&self) -> Op<'_, ()>;
+}
+
+/// Task-private media cache on the destination volume.
+pub fn media_staging_dir(root: &std::path::Path, task: TaskId) -> PathBuf {
+    root.join(uuid::Uuid::from_bytes(task).simple().to_string())
+}
+
+pub fn plain_directory(path: &std::path::Path) -> std::io::Result<bool> {
+    let metadata = path.symlink_metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(metadata.is_dir() && !metadata.is_symlink())
+}
+
+pub fn owns_media_staging(dir: &std::path::Path, task: TaskId) -> bool {
+    dir.parent()
+        .is_some_and(|root| plain_directory(root).unwrap_or(false))
+        && plain_directory(dir).unwrap_or(false)
+        && std::fs::read(dir.join(".pdm-owner")).is_ok_and(|owner| owner == task)
+}
+
+pub fn prepare_media_staging(root: &std::path::Path, task: TaskId) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let dir = media_staging_dir(root, task);
+    std::fs::create_dir_all(root)?;
+    if !plain_directory(root)? {
+        return Err(Error::other("Unsafe media staging root"));
+    }
+    match std::fs::create_dir(&dir) {
+        Ok(()) => std::fs::write(dir.join(".pdm-owner"), task)?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && owns_media_staging(&dir, task) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(dir)
 }

@@ -1604,3 +1604,70 @@ fn split_fmp4_init_and_media(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
     }
     panic!("synthetic fMP4 missing moof box");
 }
+
+#[tokio::test]
+async fn signed_hls_refresh_reuses_99_verified_segments_on_target_volume() {
+    let dir = make_temp_dir("signed-refresh");
+    let scratch = dir.join(".pdm-staging");
+    let output = dir.join("joined.bin");
+    let task = TaskDescriptor {
+        id: [26; 16],
+        source: TaskSource::Uri("https://cdn.example.com/a.m3u8".into()),
+        credential_ref: None,
+        destination: output.clone(),
+        engine_hint: Some("media".into()),
+        selection: vec!["container:original".into()],
+        priority: 0,
+        max_connections: Some(1),
+        speed_limit_bps: None,
+    };
+    let cache = staging_dir_for_task(&scratch, task.id);
+    for epoch in [1, 2] {
+        let host = Arc::new(TestHost::new());
+        let mut transport = MockHttpTransport::new();
+        if epoch == 1 {
+            transport = transport.with_pause_after(101, host.clone());
+        }
+        let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+        for n in 0..100u8 {
+            let path = format!("s{n}.bin?sig={epoch}");
+            playlist.push_str(&format!("#EXTINF:2.0,\n{path}\n"));
+            if epoch == 1 || n == 99 {
+                transport.insert(format!("https://cdn.example.com/{path}"), vec![n; 128]);
+            }
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+        transport.insert("https://cdn.example.com/a.m3u8", playlist);
+        let transport = Arc::new(transport);
+        let engine = MediaEngine::new(HttpServices::new(transport.clone()));
+        let prep = engine
+            .probe(
+                &task,
+                Context {
+                    epoch,
+                    scratch: scratch.clone(),
+                    host: host.clone(),
+                    store: Arc::new(MemoryStore::new()),
+                },
+            )
+            .await
+            .unwrap();
+        let exit = prep.session.run(vec![]).await.unwrap();
+        if epoch == 1 {
+            assert_eq!(exit, Exit::Paused);
+            assert_eq!(cache.parent().unwrap().parent(), output.parent());
+            assert!(pdm_core::storage::owns_media_staging(&cache, task.id));
+        } else {
+            assert_eq!(exit, Exit::Completed);
+            assert_eq!(transport.request_count(), 2);
+            let first = &host.snapshots()[0];
+            assert_eq!((first.accepted_bytes, first.useful_bps), (99 * 128, 0));
+            assert_eq!(
+                std::fs::read(&output).unwrap(),
+                (0..100u8).flat_map(|n| [n; 128]).collect::<Vec<_>>()
+            );
+            assert!(!cache.exists());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

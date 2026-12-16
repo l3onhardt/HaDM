@@ -313,9 +313,7 @@ impl TransferSupervisor {
 
         tokio::spawn(async move {
             let mut schedule = tokio::time::interval(Duration::from_secs(5));
-            let mut tick = tokio::time::interval(Duration::from_millis(50));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+            schedule.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -336,8 +334,9 @@ impl TransferSupervisor {
                         if !self.active_tasks.lock().await.is_empty() {
                             self.app.notify_global_limit();
                         }
+                        self.dispatch_queued_tasks().await;
                     }
-                    _ = tick.tick() => {
+                    _ = self.app.queue_changed.notified() => {
                         self.dispatch_queued_tasks().await;
                     }
                 }
@@ -345,7 +344,40 @@ impl TransferSupervisor {
         })
     }
 
-    async fn forward_control(&self, cmd: TransferCommand) {
+    async fn forward_control(self: &Arc<Self>, cmd: TransferCommand) {
+        if let TransferCommand::UpdateControl {
+            task_id,
+            intent: pdm_ipc::TransferIntent::Pause,
+            ..
+        } = &cmd
+        {
+            let task_id = task_id.clone();
+            let execution = self.active_tasks.lock().await.get(&task_id).copied();
+            let sup = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(sup) = sup.upgrade() else {
+                    return;
+                };
+                let active = sup.active_tasks.lock().await;
+                if execution.is_some() && active.get(&task_id).copied() == execution {
+                    // Keep the execution fenced until its actual exit. Retrying
+                    // must never start a second writer against the same part.
+                    sup.app.apply_transfer_finished(
+                        &task_id,
+                        TransferOutcome::Failed,
+                        None,
+                        None,
+                        Some(WireError {
+                            code: "PAUSE_TIMEOUT".into(),
+                            message: "Transfer did not acknowledge pause".into(),
+                            retryable: true,
+                            details: Default::default(),
+                        }),
+                    );
+                }
+            });
+        }
         let guard = self.worker.lock().await;
         if let Some(w) = guard.as_ref() {
             let _ = w.cmd_tx.send(cmd);
@@ -733,6 +765,8 @@ impl TransferSupervisor {
         // Reader loop: pdm-transfer -> daemon
         let sup = self.clone();
         tokio::spawn(async move {
+            let mut files = Vec::new();
+            let mut paths = Vec::new();
             loop {
                 match read_ctl_frame::<_, TransferEvent>(&mut reader).await {
                     Ok(Some(ev)) => match ev {
@@ -776,7 +810,34 @@ impl TransferSupervisor {
                                 let _ = ack.send(());
                             }
                         }
+                        TransferEvent::FileBatch {
+                            task_id,
+                            epoch,
+                            files: chunk,
+                            owned,
+                        } => {
+                            if sup.active_tasks.lock().await.get(&task_id)
+                                == Some(&(child_pid, epoch))
+                            {
+                                files.extend(chunk);
+                                paths.extend(owned);
+                            }
+                        }
+                        TransferEvent::Profile {
+                            task_id,
+                            epoch,
+                            profile,
+                        } => {
+                            if sup.active_tasks.lock().await.get(&task_id)
+                                == Some(&(child_pid, epoch))
+                            {
+                                sup.app.learn_profile(profile);
+                            }
+                        }
                         TransferEvent::Progress {
+                            integrity_state,
+                            diagnostic_code,
+                            diagnostic_hint,
                             task_id,
                             epoch,
                             status,
@@ -788,14 +849,27 @@ impl TransferSupervisor {
                             active_connections,
                             segment_map_b64,
                             workers,
-                            torrent,
+                            mut torrent,
                             transient_error,
                             ..
                         } => {
+                            if let Some(stats) = &mut torrent
+                                && !files.is_empty()
+                            {
+                                stats.files = std::mem::take(&mut files);
+                            }
                             if sup.active_tasks.lock().await.get(&task_id)
                                 != Some(&(child_pid, epoch))
                             {
                                 continue;
+                            }
+                            if let Some(state) = integrity_state {
+                                sup.app.record_integrity(
+                                    &task_id,
+                                    &state,
+                                    diagnostic_code.as_deref(),
+                                    diagnostic_hint.as_deref(),
+                                );
                             }
                             sup.app.apply_transfer_progress(
                                 task_id,
@@ -851,6 +925,7 @@ impl TransferSupervisor {
                             }
                         }
                         TransferEvent::Finished {
+                            mut owned,
                             task_id,
                             epoch,
                             outcome,
@@ -859,21 +934,24 @@ impl TransferSupervisor {
                             error,
                             ..
                         } => {
+                            owned.append(&mut paths);
                             let mut active = sup.active_tasks.lock().await;
                             if active.get(&task_id) != Some(&(child_pid, epoch)) {
                                 continue;
                             }
                             active.remove(&task_id);
+                            sup.app.queue_changed.notify_one();
                             sup.pending_starts
                                 .lock()
                                 .await
                                 .remove(&(task_id.clone(), epoch));
-                            sup.app.apply_transfer_finished(
+                            sup.app.finish_with_receipt(
                                 &task_id,
                                 outcome,
                                 final_path,
                                 output_bytes,
                                 error,
+                                owned,
                             );
                         }
                         TransferEvent::IdleExiting => {

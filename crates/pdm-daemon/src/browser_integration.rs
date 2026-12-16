@@ -23,7 +23,7 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 /// Deterministic PDM MV3 Chrome/Edge Extension ID (derived from embedded SPKI public key).
 pub const FIXED_EXTENSION_ID: &str = "ggajagfongigbcheckdcldgcbbffgenc";
 /// Packaged MV3 extension version matching `extensions/pdm-browser/public/manifest.json`.
-pub const EXTENSION_VERSION: &str = "1.0.0";
+pub const EXTENSION_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Native messaging host identifier matching `com.pdm.native_host`.
 pub const NATIVE_HOST_NAME: &str = "com.pdm.native_host";
 

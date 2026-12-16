@@ -14,7 +14,7 @@ import type {
   TaskCategory,
   TaskDetail,
 } from '../types/ipc';
-import { ACTIVE_STATUSES } from '../types/ipc';
+import { ACTIVE_STATUSES, needsSourceRefresh } from '../types/ipc';
 import { daemonClient } from '../lib/daemonClient';
 import { getI18n, knownErrorCode } from '../i18n';
 import { ResolutionSession } from '../lib/media';
@@ -111,7 +111,16 @@ export function usePdmStore() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [inspectedId, setInspectedId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [savedDetail, setDetail] = useState<TaskDetail | null>(null);
+  // Overlay edits on live telemetry. Clearing the overlay rolls back only the edited fields.
+  const [torrentEdit, setTorrentEdit] = useState<{
+    id: string; files: NonNullable<TaskDetail['torrent']>['files']; sequential?: boolean;
+  } | null>(null);
+  const torrentBusy = !!torrentEdit;
+  const detail = torrentEdit && savedDetail?.task.id === torrentEdit.id && savedDetail.torrent
+    ? { ...savedDetail, torrent: { ...savedDetail.torrent, files: torrentEdit.files,
+        sequential: torrentEdit.sequential ?? savedDetail.torrent.sequential } }
+    : savedDetail;
 
   const [refreshTarget, setRefreshTarget] = useState<TaskDetail | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ rows: Row[]; deleteFile: boolean } | null>(null);
@@ -308,9 +317,22 @@ export function usePdmStore() {
               break;
             }
             case 'task.progress_batch': {
-              // Imperative LiveLayer update only — ZERO React re-renders per Serenity Rule S4 & §7.3!
+              // Byte ticks stay imperative. Only a change in diagnostic metadata affects the list.
+              let next = currentRows.current;
               for (const p of ev.payload.items) {
-                if (currentRows.current.get(p.id)?.rev === p.rev) liveLayer.ingestProgress(p);
+                const row = next.get(p.id);
+                if (!row || row.rev !== p.rev) continue;
+                liveLayer.ingestProgress(p);
+                if ((p.integrity_state !== undefined && p.integrity_state !== row.integrity_state) ||
+                    (p.diagnostic_code !== undefined && p.diagnostic_code !== row.diagnostic_code) ||
+                    (p.diagnostic_hint !== undefined && p.diagnostic_hint !== row.diagnostic_hint)) {
+                  if (next === currentRows.current) next = new Map(next);
+                  next.set(p.id, { ...row, ...p });
+                }
+              }
+              if (next !== currentRows.current) {
+                currentRows.current = next;
+                setRowsMap(next);
               }
               break;
             }
@@ -325,6 +347,7 @@ export function usePdmStore() {
               liveLayer.ingestWorkers(ev.payload.progress.id, ev.payload.workers);
               setDetail((prev) => {
                 if (!prev || prev.task.id !== ev.payload.progress.id) return prev;
+                const incoming = ev.payload.progress.torrent;
                 const lastPt = prev.history[prev.history.length - 1];
                 const nextHistory =
                   !lastPt || ev.payload.at_ms - lastPt.at_ms >= 900
@@ -333,7 +356,12 @@ export function usePdmStore() {
                 return {
                   ...prev,
                   task: { ...prev.task, ...ev.payload.progress },
-                  torrent: ev.payload.progress.torrent ?? prev.torrent,
+                  torrent: incoming ? {
+                    ...prev.torrent,
+                    ...incoming,
+                    files: incoming.files.length ? incoming.files : prev.torrent?.files ?? [],
+                    sequential: incoming.sequential ?? prev.torrent?.sequential,
+                  } : prev.torrent,
                   workers: ev.payload.workers,
                   history: nextHistory,
                 };
@@ -447,6 +475,27 @@ export function usePdmStore() {
       alive = false;
     };
   }, [inspectorOpen, inspectedId, inspectedRev]);
+
+  // Magnets may gain a file tree after the drawer opens. Ticks never carry that tree.
+  const waitingForFiles = detail?.task.kind === 'bittorrent' && detail.task.status === 'running' &&
+    !detail.torrent?.files.length && detail.task.id === inspectedId;
+  useEffect(() => {
+    if (!inspectorOpen || !inspectedId || !waitingForFiles) return;
+    let active = true;
+    let timer: number;
+    const loadFiles = async () => {
+      const next = await daemonClient.getTaskDetail(inspectedId).catch(() => null);
+      if (!active) return;
+      if (next?.torrent?.files.length && next.task.rev === inspectedRev) {
+        setDetail(prev => prev?.task.id === inspectedId && !prev.torrent?.files.length
+          ? { ...prev, torrent: next.torrent } : prev);
+      } else {
+        timer = window.setTimeout(loadFiles, 2500);
+      }
+    };
+    timer = window.setTimeout(loadFiles, 1500);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [inspectorOpen, inspectedId, inspectedRev, waitingForFiles]);
 
   // Keep scoped WS subscription aligned with visible list & Inspector
   const filteredSortedIds = useMemo(() => {
@@ -564,7 +613,7 @@ export function usePdmStore() {
           updated = await daemonClient.pauseTask(row.id, row.rev);
         } else if (row.status === 'paused') {
           updated = await daemonClient.resumeTask(row.id, row.rev);
-        } else if (row.error?.code === 'AUTH_EXPIRED' && row.status === 'failed') {
+        } else if (needsSourceRefresh(row)) {
           const target = await daemonClient.getTaskDetail(row.id);
           if (target.task.rev === currentRows.current.get(row.id)?.rev) setRefreshTarget(target);
         } else if (row.status === 'canceled') {
@@ -590,10 +639,10 @@ export function usePdmStore() {
     [showToast, acceptRows, openInspector, report, t],
   );
 
-  const refreshSource = async (url: string, audioUrl?: string) => {
+  const refreshSource = async (url: string, audioUrl?: string, confirmSampleResume?: boolean) => {
     if (!refreshTarget) return;
     const { id, rev } = refreshTarget.task;
-    const row = await daemonClient.refreshSource(id, rev, url, audioUrl);
+    const row = await daemonClient.refreshSource(id, rev, url, audioUrl, confirmSampleResume);
     acceptRows([row]);
     setRefreshTarget(null);
   };
@@ -667,16 +716,20 @@ export function usePdmStore() {
     setNewSheetOpen(true);
   }, []);
 
-  const downloadCreated = (row: Row, start: boolean) => {
-    acceptRows([row]);
+  const downloadsCreated = (rows: Row[], start: boolean, single = false) => {
+    const [row] = rows;
+    if (!row) return;
+    acceptRows(rows);
     setNewSheetOpen(false);
     setNewSheetInitialUrl(null);
     setSelectedIds(new Set([row.id]));
     setInspectedId(row.id);
     setSearch('');
     setNav('all');
-    showToast(t(start ? 'started' : 'added', { file: row.filename }), 'activity');
+    showToast(single ? t(start ? 'started' : 'added', { file: row.filename })
+      : t(start ? 'batchStarted' : 'batchAdded', { count: rows.length }), 'activity');
   };
+  const downloadCreated = (row: Row, start: boolean) => downloadsCreated([row], start, true);
 
   // Apply edits immediately, but issue revision-checked PATCHes one at a time.
   const settingsQueue = useRef(Promise.resolve());
@@ -713,26 +766,33 @@ export function usePdmStore() {
     finally { setBrowserRepairing(false); }
   };
 
-  const toggleTorrentFile = useCallback(
-    async (taskId: string, fileIndex: number, nextSelected: boolean) => {
-      if (!detail || detail.task.id !== taskId || !detail.torrent) return;
-      const nextFiles = detail.torrent.files.map((f) =>
-        f.index === fileIndex ? { ...f, selected: nextSelected } : f,
-      );
-      const mask = nextFiles.map((f) => f.selected);
-      setDetail((prev) =>
-        prev && prev.task.id === taskId && prev.torrent
-          ? { ...prev, torrent: { ...prev.torrent, files: nextFiles } }
-          : prev,
-      );
-      const updated = await daemonClient.updateTorrentFiles(taskId, detail.task.rev, mask);
-      if (updated && updated.task.rev >= (currentRows.current.get(taskId)?.rev ?? 0)) {
+  async function editTorrent(taskId: string, change: { index: number; selected: boolean } | { sequential: boolean }) {
+    if (torrentBusy || detail?.task.id !== taskId || !detail.torrent) return;
+    const files = 'index' in change
+      ? detail.torrent.files.map(f => f.index === change.index ? { ...f, selected: change.selected } : f)
+      : detail.torrent.files;
+    const mask = files.map(f => f.selected);
+    setTorrentEdit({ id: taskId, files, sequential: 'sequential' in change ? change.sequential : undefined });
+    try {
+      const updated = 'sequential' in change
+        ? await daemonClient.updateTorrentFiles(taskId, detail.task.rev, mask, change.sequential)
+        : await daemonClient.updateTorrentFiles(taskId, detail.task.rev, mask);
+      if (!updated) throw new Error('VALIDATION_ERROR');
+      if (updated.task.rev >= (currentRows.current.get(taskId)?.rev ?? 0)) {
         acceptRows([updated.task]);
-        setDetail((prev) => prev?.task.id === taskId ? updated : prev);
+        setDetail(prev => prev?.task.id === taskId ? updated : prev);
       }
-    },
-    [detail, acceptRows],
-  );
+    } catch (error) {
+      report(error);
+    } finally {
+      setTorrentEdit(null);
+    }
+  }
+
+  const toggleTorrentFile = (taskId: string, index: number, selected: boolean) =>
+    editTorrent(taskId, { index, selected });
+  const toggleTorrentSequential = (taskId: string, sequential: boolean) =>
+    editTorrent(taskId, { sequential });
 
   return {
     rowsMap,
@@ -747,7 +807,7 @@ export function usePdmStore() {
     guideHidden, dismissGuide,
     refreshBrowserStatus,
     repairBrowserIntegration,
-    toggleTorrentFile,
+    toggleTorrentFile, toggleTorrentSequential, torrentBusy,
     nav,
     setNav,
     search,
@@ -776,7 +836,7 @@ export function usePdmStore() {
     newSheetInitialUrl,
     droppedTorrent,
     openNewDownload,
-    downloadCreated, session, tools, refreshTools, installing, installTools,
+    downloadCreated, downloadsCreated, session, tools, refreshTools, installing, installTools,
     openSettings, settingsSection, report, lastError,
     toast,
     showToast,

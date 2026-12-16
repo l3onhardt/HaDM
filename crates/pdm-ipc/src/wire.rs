@@ -383,6 +383,9 @@ pub struct ProbeInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTaskRequest {
+    /// Ordered SHA-256 digests of 64 KiB chunks, in hex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_sha256: Vec<String>,
     pub source: WireSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
@@ -479,6 +482,8 @@ pub struct EditTaskRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshSourceRequest {
+    #[serde(default)]
+    pub confirm_sample_resume: bool,
     pub source: HttpSource,
     #[serde(default)]
     pub audio_url: Option<String>,
@@ -508,6 +513,25 @@ pub struct TorrentFileEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TorrentStats {
+    #[serde(default)]
+    pub sequential: bool,
+    #[serde(default)]
+    pub trackers_ok: u32,
+    #[serde(default)]
+    pub trackers_total: u32,
+    #[serde(default)]
+    pub dht_active: bool,
+    #[serde(default)]
+    pub discovered_peers: u32,
+    #[serde(default)]
+    pub handshaked_peers: u32,
+    #[serde(default)]
+    pub active_downloading_peers: u32,
+    #[serde(default)]
+    pub known_availability_pct: u32,
+    #[serde(default)]
+    pub is_private: bool,
+
     pub info_hash: String,
     pub peers_connected: u32,
     pub seeds_connected: u32,
@@ -522,6 +546,12 @@ pub struct TorrentStats {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_hint: Option<String>,
     pub id: String,
     pub rev: u64,
     pub done_bytes: u64,
@@ -539,6 +569,12 @@ pub struct TaskProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_hint: Option<String>,
     #[serde(default)]
     pub thumbnail_id: Option<String>,
     #[serde(default)]
@@ -964,6 +1000,8 @@ pub struct BrowserIntegrationStatus {
 #[serde(deny_unknown_fields)]
 pub struct SettingsConfig {
     #[serde(default)]
+    pub strict_http_resume: bool,
+    #[serde(default)]
     pub locale: crate::Locale,
     #[serde(default)]
     pub media_preferences: crate::MediaPreferences,
@@ -974,6 +1012,8 @@ pub struct SettingsConfig {
     pub default_dir: String,
     pub max_tasks: u8,
     pub max_connections: u8,
+    #[serde(default = "default_peer_limit")]
+    pub max_peers_per_torrent: u16,
     #[serde(rename = "speed_limit_Bps")]
     pub speed_limit_bps: Option<u64>,
     pub limit_enabled: bool,
@@ -995,6 +1035,8 @@ pub struct SettingsConfig {
 #[serde(deny_unknown_fields)]
 pub struct SettingsPatch {
     #[serde(default)]
+    pub strict_http_resume: Option<bool>,
+    #[serde(default)]
     pub locale: Option<crate::Locale>,
     #[serde(default)]
     pub media_preferences: Option<crate::MediaPreferences>,
@@ -1008,6 +1050,8 @@ pub struct SettingsPatch {
     pub max_tasks: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_peers_per_torrent: Option<u16>,
     #[serde(
         rename = "speed_limit_Bps",
         default,
@@ -1068,3 +1112,5 @@ mod tests {
         assert_eq!(set.speed_limit_bps, Some(Some(2_097_152)));
     }
 }
+
+fn default_peer_limit() -> u16 { 60 }

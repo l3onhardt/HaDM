@@ -121,6 +121,15 @@ export interface TorrentFileEntry {
 }
 
 export interface TorrentStats {
+  trackers_ok?: number;
+  trackers_total?: number;
+  dht_active?: boolean;
+  discovered_peers?: number;
+  handshaked_peers?: number;
+  active_downloading_peers?: number;
+  known_availability_pct?: number;
+  is_private?: boolean;
+  sequential?: boolean;
   info_hash: string;
   peers_connected: number;
   seeds_connected: number;
@@ -130,7 +139,12 @@ export interface TorrentStats {
   files: TorrentFileEntry[];
 }
 
+export type IntegrityState = 'hash_verified' | 'validator_matched' | 'sample_matched' | 'unverified';
+
 export interface Progress {
+  integrity_state?: IntegrityState | null;
+  diagnostic_code?: string | null;
+  diagnostic_hint?: string | null;
   id: string;
   rev: number;
   done_bytes: number;
@@ -384,6 +398,8 @@ export interface Settings {
   tray: boolean;
   close_to_tray: boolean;
   ffmpeg_path: string | null;
+  strict_http_resume?: boolean;
+  max_peers_per_torrent?: number;
   http3_enabled?: boolean;
   tls_profile?: TlsProfile;
   launch_at_startup?: boolean;
@@ -436,6 +452,11 @@ export type WsEvent =
   | { type: 'settings.updated'; payload: { rev: number } }
   | { type: 'catalog.invalidated'; payload: { catalog_rev: number } }
   | { type: 'transport.closed'; payload: Record<string, never> };
+
+export function needsSourceRefresh(row: Row) {
+  return row.status === 'failed' && [row.error?.code, row.diagnostic_code].some(code =>
+    code === 'AUTH_EXPIRED' || code === 'MEDIA_URL_EXPIRED' || code === 'SOURCE_IDENTITY_UNVERIFIED');
+}
 
 export const ACTIVE_STATUSES: ReadonlySet<TaskStatus> = new Set([
   'queued',

@@ -24,13 +24,47 @@ export function videoSite(host: string) {
 export function linkKind(input: string) {
   const url = normalizeLink(input);
   if (/\s/.test(url)) return null;
-  if (/^magnet:\?.*\bxt=urn:bt(?:ih|mh):/i.test(url)) return 'magnet';
+  if (/^magnet:\?(?:[^&]*&)*xt=urn:bt(?:ih|mh):[a-z0-9]+(?:&|$)/i.test(url)) return 'magnet';
   if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) return null;
   const { hostname, pathname } = new URL(url);
   if (videoSite(hostname)) return 'page';
   if (/\.torrent$/i.test(pathname)) return 'torrent';
   if (/\.(m3u8|mpd)$/i.test(pathname)) return 'manifest';
   return 'http';
+}
+
+export type ExtractedLink = { url: string; kind: NonNullable<ReturnType<typeof linkKind>> };
+
+function trimLink(token: string) {
+  // Drop only unmatched closing delimiters, keeping e.g. /Album_(live) and ?tag[]=x.
+  const balance: Record<string, number> = { ')': 0, ']': 0, '}': 0 };
+  const closers: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+  for (const char of token) {
+    if (closers[char]) balance[closers[char]]++;
+    else if (char in balance) balance[char]--;
+  }
+  let end = token.length;
+  while (end) {
+    const char = token[end - 1];
+    if (balance[char] < 0) balance[char]++;
+    else if (!/[.,;:!?'"*>]/.test(char)) break;
+    end--;
+  }
+  return token.slice(0, end);
+}
+
+export function extractLinks(raw: string): ExtractedLink[] {
+  const pattern = /(?:magnet:\?|https?:\/\/|(?<![\w.@/-])(?:www\.|m\.)?(?:b23\.tv|bilibili\.com|youtube\.com|youtu\.be)\/)[^\s<>"\x60，。！？；、（）【】“”‘’]+|\bBV[a-z0-9]{10}\b/gi;
+  const seen = new Set<string>();
+  const result: ExtractedLink[] = [];
+  for (const [token] of raw.matchAll(pattern)) {
+    const url = normalizeLink(trimLink(token));
+    const kind = linkKind(url);
+    if (!kind || seen.has(url)) continue;
+    seen.add(url);
+    result.push({ url, kind });
+  }
+  return result;
 }
 
 export function manifestVariants(manifest: Manifest): MediaVariant[] {

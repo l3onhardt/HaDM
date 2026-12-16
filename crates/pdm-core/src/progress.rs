@@ -15,8 +15,27 @@ pub struct TorrentFileEntry {
 }
 
 /// Live BitTorrent swarm & file statistics (Phase 4).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TorrentStats {
+    #[serde(default)]
+    pub sequential: bool,
+    #[serde(default)]
+    pub trackers_ok: u32,
+    #[serde(default)]
+    pub trackers_total: u32,
+    #[serde(default)]
+    pub dht_active: bool,
+    #[serde(default)]
+    pub discovered_peers: u32,
+    #[serde(default)]
+    pub handshaked_peers: u32,
+    #[serde(default)]
+    pub active_downloading_peers: u32,
+    #[serde(default)]
+    pub known_availability_pct: u32,
+    #[serde(default)]
+    pub is_private: bool,
+
     pub info_hash: String,
     pub peers_connected: u32,
     pub seeds_connected: u32,
@@ -27,7 +46,7 @@ pub struct TorrentStats {
 }
 
 /// Per-worker live telemetry sample for Inspector Drawer & SegmentMap cursors.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkerTelemetry {
     pub slot: u8,
     pub host: String,
@@ -42,7 +61,7 @@ pub struct WorkerTelemetry {
 }
 
 /// Optional multi-lane breakdown (e.g. `file`, `video`, `audio:en`, `pieces`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SegmentLaneMap {
     pub lane: String,
     pub generation: u64,
@@ -51,9 +70,35 @@ pub struct SegmentLaneMap {
     pub bins: Vec<[u64; 4]>,
 }
 
-/// High-frequency progress snapshot pushed from running sessions to `Host::report`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Evidence established for the current download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrityState {
+    HashVerified,
+    ValidatorMatched,
+    SampleMatched,
+    Unverified,
+}
+
+impl IntegrityState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HashVerified => "hash_verified",
+            Self::ValidatorMatched => "validator_matched",
+            Self::SampleMatched => "sample_matched",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProgressSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_state: Option<IntegrityState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_hint: Option<String>,
     pub id: TaskId,
     pub epoch: u64,
     pub seq: u64,

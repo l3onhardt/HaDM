@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, DATE, ETAG,
-    HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER,
+    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, DATE, ETAG, HeaderValue,
+    IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER,
 };
 use http::{HeaderMap, Method, StatusCode};
 use pdm_core::{Fault, Op, TaskId};
@@ -16,9 +16,29 @@ use url::Url;
 use crate::security::{resolve_filename, sanitize_client_headers};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, protocol_label};
 
-/// Per-task HTTP request metadata (method, allowlisted headers, optional POST body, expected digest).
+/// Per-task integrity policy and origin feedback shared with the transfer runtime.
+#[derive(Clone, Debug, Default)]
+pub struct HttpPolicy {
+    pub strict: bool,
+    pub original_scope: Option<String>,
+    pub confirm_sample_resume: bool,
+    pub chunks: Arc<[[u8; 32]]>,
+    pub profile: Arc<std::sync::Mutex<PerformanceProfile>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PerformanceProfile {
+    pub origin: String,
+    pub safe_connections: u8,
+    pub h2: Option<bool>,
+    pub h3: Option<bool>,
+    pub rtt_ms: Option<u64>,
+    pub backoff_until_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpRequestMeta {
+    pub policy: HttpPolicy,
     pub method: Method,
     pub headers: HeaderMap,
     pub body: Option<Bytes>,
@@ -30,6 +50,7 @@ pub struct HttpRequestMeta {
 impl Default for HttpRequestMeta {
     fn default() -> Self {
         Self {
+            policy: HttpPolicy::default(),
             method: Method::GET,
             headers: HeaderMap::new(),
             body: None,
@@ -58,6 +79,7 @@ pub enum StrongValidator {
     ETag(String),
     LastModified(String),
     ExpectedSha256([u8; 32]),
+    ChunkHashes([u8; 32]),
 }
 
 impl StrongValidator {
@@ -65,7 +87,7 @@ impl StrongValidator {
     pub fn as_if_range_value(&self) -> Option<&str> {
         match self {
             Self::ETag(tag) | Self::LastModified(tag) => Some(tag.as_str()),
-            Self::ExpectedSha256(_) => None,
+            Self::ExpectedSha256(_) | Self::ChunkHashes(_) => None,
         }
     }
 
@@ -74,6 +96,7 @@ impl StrongValidator {
         match self {
             Self::ETag(tag) => format!("etag:{tag}"),
             Self::LastModified(lm) => format!("lm:{lm}"),
+            Self::ChunkHashes(digest) => format!("chunks:{digest:02x?}"),
             Self::ExpectedSha256(digest) => {
                 let mut hex = String::with_capacity(64);
                 for b in digest {
@@ -114,9 +137,10 @@ pub struct ProbeMetadata {
     pub identity: Vec<u8>,
 }
 
-/// Output of `probe_http_resource`: metadata plus an optional already-open `200 OK` streaming response
-/// to reuse directly as a single-stream transfer (avoiding duplicate `POST` or single-use signed URL fetches).
+/// The sanitized headers and the first usable data stream after redirects.
 pub struct HttpProbeOutcome {
+    pub headers: HeaderMap,
+    pub evidence: ResponseEvidence,
     pub meta: ProbeMetadata,
     pub prefetched_response: Option<HttpResponse>,
 }
@@ -134,8 +158,8 @@ impl Default for ProbeOptions {
     fn default() -> Self {
         Self {
             skip_head: false,
-            min_segmented_bytes: 8 * 1024 * 1024,
-            require_strong_validator: true,
+            min_segmented_bytes: 1024 * 1024,
+            require_strong_validator: false,
             probe_timeout: Duration::from_secs(10),
         }
     }
@@ -187,11 +211,7 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     }
     let target_time = httpdate::parse_http_date(val).ok()?;
     let now = SystemTime::now();
-    Some(
-        target_time
-            .duration_since(now)
-            .unwrap_or(Duration::ZERO),
-    )
+    Some(target_time.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
 /// Extracts a strong validator from HTTP response headers (and optional expected SHA-256).
@@ -264,465 +284,318 @@ fn parse_mime(headers: &HeaderMap) -> Option<String> {
     (!essence.is_empty()).then_some(essence)
 }
 
-/// Builds a deterministic resource identity binding `(origin, validator, total_bytes)`.
+/// Builds a deterministic resource identity binding `(origin, path, validator, total_bytes)`.
 pub fn build_resource_identity(
     final_url: &Url,
     validator: Option<&StrongValidator>,
     total_bytes: Option<u64>,
 ) -> Vec<u8> {
-    let scheme = final_url.scheme().to_ascii_lowercase();
-    let host = final_url.host_str().unwrap_or("").to_ascii_lowercase();
-    let port = final_url.port_or_known_default().unwrap_or(0);
-    let val_tag = validator
+    let tag = validator
         .map(StrongValidator::identity_tag)
-        .unwrap_or_else(|| format!("unverified:{}", final_url.path()));
-    let size_tag = total_bytes
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    format!("http:v1|{scheme}://{host}:{port}|{val_tag}|{size_tag}").into_bytes()
+        .unwrap_or_default();
+    let path = final_url.path();
+    let origin = final_url.origin().ascii_serialization();
+    let grade = if validator.is_some() {
+        "strong"
+    } else {
+        "weak"
+    };
+    format!(
+        "http:v2|{grade}|{origin}|{}:{path}|{tag}|{total_bytes:?}",
+        path.len()
+    )
+    .into_bytes()
 }
 
-/// Probes an HTTP(S) resource:
-/// - For `POST`: executes once and retains the live response body for single-stream consumption.
-/// - For `GET`: tries `HEAD` first (falling back to `GET Range: bytes=0-0` on 403/405/501 or missing length),
-///   verifies real `206 Partial Content` + `Content-Range` + strong validator before enabling segmentation,
-///   and gracefully falls back to single-stream download (reusing the `200 OK` body) if ranges are unsupported.
+pub(crate) fn high_risk(name: &str) -> bool {
+    let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+    let ext = decoded
+        .trim_end_matches([' ', '.'])
+        .rsplit('.')
+        .next()
+        .unwrap_or_default();
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "msi"
+            | "iso"
+            | "img"
+            | "dll"
+            | "sys"
+            | "cab"
+            | "msix"
+            | "appx"
+            | "dmg"
+            | "pkg"
+            | "com"
+            | "scr"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "jar"
+            | "apk"
+            | "msixbundle"
+            | "appxbundle"
+            | "msp"
+            | "vhd"
+            | "vhdx"
+    )
+}
+
+#[derive(Clone, Default)]
+pub struct ResponseEvidence {
+    etag: Option<HeaderValue>,
+    modified: Option<HeaderValue>,
+}
+
+impl ResponseEvidence {
+    pub(crate) fn observe(&mut self, headers: &HeaderMap) -> Result<(), Fault> {
+        for (key, saved) in [(ETAG, &mut self.etag), (LAST_MODIFIED, &mut self.modified)] {
+            for value in headers.get_all(key) {
+                if saved.as_ref().is_some_and(|old| old != value) {
+                    return Err(changed("Conflicting response validators"));
+                }
+                *saved = Some(value.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn changed(message: &str) -> Fault {
+    Fault::new("SOURCE_CHANGED", message, false)
+}
+
+pub(crate) fn check_range(
+    headers: &HeaderMap,
+    start: u64,
+    end: Option<u64>,
+    total: Option<u64>,
+) -> Result<u64, Fault> {
+    let mut ranges = headers.get_all(CONTENT_RANGE).iter();
+    let Some(ContentRange::Range {
+        start: first,
+        end_incl,
+        total: Some(size),
+    }) = ranges
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range)
+    else {
+        return Err(changed("Missing or invalid Content-Range"));
+    };
+    if ranges.next().is_some()
+        || start != first
+        || end_incl + 1 != end.unwrap_or(size)
+        || total.is_some_and(|n| n != size)
+        || headers.get_all(CONTENT_LENGTH).iter().any(|v| {
+            v.to_str().ok().and_then(|n| n.parse::<u64>().ok()) != Some(end_incl + 1 - first)
+        })
+        || headers
+            .get_all(http::header::CONTENT_ENCODING)
+            .iter()
+            .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(changed("Range boundaries, size or encoding changed"));
+    }
+    Ok(size)
+}
+
+/// An open-ended GET is also the first data stream. Strict HEAD-based probes
+/// use a bounded capability check for validated resources (including resumes).
 pub async fn probe_http_resource(
     transport: &Arc<dyn HttpTransport>,
     url: Url,
     meta: &HttpRequestMeta,
     options: &ProbeOptions,
 ) -> Result<HttpProbeOutcome, Fault> {
-    let base_headers = sanitize_client_headers(&meta.headers);
-
-    // Non-GET requests (e.g., POST form/API downloads with Content-Type + body) execute once
-    // and stream directly without HEAD or Range fan-out.
-    if meta.method != Method::GET {
-        let req = HttpRequest {
-            method: meta.method.clone(),
-            url,
-            headers: base_headers,
-            body: meta.body.clone(),
-            credential_partition: meta.credential_partition,
-            request_id: 1,
-        };
-        let resp = execute_with_timeout(transport, req, options.probe_timeout).await?;
-        check_probe_status(&resp)?;
-
-        let total_bytes = parse_content_length(&resp.headers);
-        let validator = extract_strong_validator(&resp.headers, meta.expected_sha256);
-        let filename = resolve_filename(
-            meta.explicit_filename.as_deref(),
-            resp.headers.get(CONTENT_DISPOSITION),
-            &resp.final_url,
-        );
-        let mime = parse_mime(&resp.headers);
-        let protocol = protocol_label(resp.version).to_string();
-        let identity = build_resource_identity(&resp.final_url, validator.as_ref(), total_bytes);
-
-        return Ok(HttpProbeOutcome {
-            meta: ProbeMetadata {
-                final_url: resp.final_url.clone(),
-                filename,
-                mime,
-                protocol,
-                total_bytes,
-                validator,
-                supports_range_206: false,
-                resumable: false,
-                can_segment: false,
-                identity,
-            },
-            prefetched_response: Some(resp),
-        });
-    }
-
-    struct HeadProbeInfo {
-        headers: HeaderMap,
-        total_bytes: Option<u64>,
-        validator: Option<StrongValidator>,
-    }
-
-    // Step 1: Attempt HEAD unless skipped.
-    let mut head_info: Option<HeadProbeInfo> = None;
-    let mut probe_url = url.clone();
-
-    if !options.skip_head {
-        let head_req = HttpRequest {
-            method: Method::HEAD,
-            url: url.clone(),
-            headers: base_headers.clone(),
-            body: None,
-            credential_partition: meta.credential_partition,
-            request_id: 1,
-        };
-        if let Ok(head_resp) = execute_with_timeout(transport, head_req, options.probe_timeout).await
-        {
-            match head_resp.status {
-                StatusCode::OK => {
-                    let total = parse_content_length(&head_resp.headers);
-                    let validator =
-                        extract_strong_validator(&head_resp.headers, meta.expected_sha256);
-                    let protocol = protocol_label(head_resp.version).to_string();
-                    probe_url = head_resp.final_url.clone();
-
-                    // Empty 0-byte resource needs no range probe.
-                    if total == Some(0) {
-                        let filename = resolve_filename(
-                            meta.explicit_filename.as_deref(),
-                            head_resp.headers.get(CONTENT_DISPOSITION),
-                            &head_resp.final_url,
-                        );
-                        let mime = parse_mime(&head_resp.headers);
-                        let identity = build_resource_identity(
-                            &head_resp.final_url,
-                            validator.as_ref(),
-                            Some(0),
-                        );
-                        return Ok(HttpProbeOutcome {
-                            meta: ProbeMetadata {
-                                final_url: head_resp.final_url,
-                                filename,
-                                mime,
-                                protocol,
-                                total_bytes: Some(0),
-                                validator,
-                                supports_range_206: false,
-                                resumable: false,
-                                can_segment: false,
-                                identity,
-                            },
-                            prefetched_response: None,
-                        });
-                    }
-
-                    // If server explicitly advertises `Accept-Ranges: none`, skip range probe.
-                    let explicit_no_ranges = head_resp
-                        .headers
-                        .get(ACCEPT_RANGES)
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"));
-
-                    if let Some(len) = total
-                        && (explicit_no_ranges
-                            || (options.require_strong_validator && validator.is_none()))
-                    {
-                        let filename = resolve_filename(
-                            meta.explicit_filename.as_deref(),
-                            head_resp.headers.get(CONTENT_DISPOSITION),
-                            &head_resp.final_url,
-                        );
-                        let mime = parse_mime(&head_resp.headers);
-                        let identity = build_resource_identity(
-                            &head_resp.final_url,
-                            validator.as_ref(),
-                            Some(len),
-                        );
-                        return Ok(HttpProbeOutcome {
-                            meta: ProbeMetadata {
-                                final_url: head_resp.final_url,
-                                filename,
-                                mime,
-                                protocol,
-                                total_bytes: Some(len),
-                                validator,
-                                supports_range_206: false,
-                                resumable: false,
-                                can_segment: false,
-                                identity,
-                            },
-                            prefetched_response: None,
-                        });
-                    }
-
-                    head_info = Some(HeadProbeInfo {
-                        headers: head_resp.headers,
-                        total_bytes: total,
-                        validator,
-                    });
-                }
-                StatusCode::GONE => {
-                    return Err(map_http_status_fault(&head_resp));
-                }
-                StatusCode::TOO_MANY_REQUESTS => {
-                    return Err(map_http_status_fault(&head_resp));
-                }
-                // 401 / 403 / 405 / 501 / 503 or other HEAD rejections fall through to Range GET.
-                _ => {}
-            }
-        }
-    }
-
-    // Step 2: Verify true `206 Partial Content` via `GET Range: bytes=0-0`.
-    let mut range_headers = base_headers.clone();
-    range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
-    if let Some(HeadProbeInfo {
-        validator: Some(val),
-        ..
-    }) = &head_info
-        && let Some(if_range) = val.as_if_range_value()
-        && let Ok(hv) = HeaderValue::from_str(if_range)
-    {
-        range_headers.insert(IF_RANGE, hv);
-    }
-
-    let range_req = HttpRequest {
-        method: Method::GET,
-        url: probe_url.clone(),
-        headers: range_headers,
-        body: None,
+    let get = meta.method == Method::GET;
+    let mut headers = sanitize_client_headers(&meta.headers);
+    crate::security::enforce_identity_encoding(&mut headers);
+    let mut target = url.clone();
+    let mut head = HeaderMap::new();
+    let mut evidence = ResponseEvidence::default();
+    let request = |method, target: &Url, headers: HeaderMap| HttpRequest {
+        method,
+        url: target.clone(),
+        headers,
+        body: if get { None } else { meta.body.clone() },
         credential_partition: meta.credential_partition,
-        request_id: 2,
+        request_id: 1,
     };
-
-    let mut resp = execute_with_timeout(transport, range_req, options.probe_timeout).await?;
-
-    match resp.status {
-        StatusCode::PARTIAL_CONTENT => {
-            let parsed_range = resp
-                .headers
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range);
-
-            let total_from_range = match parsed_range {
-                Some(ContentRange::Range {
-                    start: 0,
-                    end_incl: 0,
-                    total: Some(total),
-                }) => Some(total),
-                Some(ContentRange::Range {
-                    start: 0,
-                    total: Some(total),
-                    ..
-                }) => Some(total),
-                _ => None,
-            };
-
-            // Drain only the 1-byte probe body (bounded to 16 KiB) so misbehaving servers
-            // returning a large 206 body never stall probing.
-            if matches!(
-                parsed_range,
-                Some(ContentRange::Range {
-                    start: 0,
-                    end_incl: 0,
-                    ..
-                })
-            ) {
-                let mut drained = 0usize;
-                while drained < 16 * 1024 {
-                    match resp.body.next_chunk().await {
-                        Ok(Some(chunk)) => drained = drained.saturating_add(chunk.len()),
-                        _ => break,
-                    }
-                }
-            }
-
-            let head_headers = head_info.as_ref().map(|h| &h.headers);
-            let total_bytes = total_from_range
-                .or_else(|| head_info.as_ref().and_then(|h| h.total_bytes));
-            let validator = extract_strong_validator(&resp.headers, meta.expected_sha256)
-                .or_else(|| head_info.as_ref().and_then(|h| h.validator.clone()));
-            let cd = resp
-                .headers
-                .get(CONTENT_DISPOSITION)
-                .or_else(|| head_headers.and_then(|h| h.get(CONTENT_DISPOSITION)));
-            let filename =
-                resolve_filename(meta.explicit_filename.as_deref(), cd, &resp.final_url);
-            let mime = parse_mime(&resp.headers)
-                .or_else(|| head_headers.and_then(parse_mime));
-            let protocol = protocol_label(resp.version).to_string();
-
-            let verified_206 = total_from_range.is_some();
-            let has_valid_validator =
-                validator.is_some() || !options.require_strong_validator;
-            let resumable = verified_206 && has_valid_validator;
-            let can_segment = resumable
-                && total_bytes.is_some_and(|len| len >= options.min_segmented_bytes);
-            let identity =
-                build_resource_identity(&resp.final_url, validator.as_ref(), total_bytes);
-
-            Ok(HttpProbeOutcome {
-                meta: ProbeMetadata {
-                    final_url: resp.final_url,
-                    filename,
-                    mime,
-                    protocol,
-                    total_bytes,
-                    validator,
-                    supports_range_206: verified_206,
-                    resumable,
-                    can_segment,
-                    identity,
-                },
-                prefetched_response: None,
-            })
+    if get
+        && !options.skip_head
+        && options.require_strong_validator
+        && let Ok((resp, crossed)) = execute_with_timeout(
+            transport,
+            request(Method::HEAD, &target, headers.clone()),
+            options.probe_timeout,
+        )
+        .await
+    {
+        if crossed {
+            crate::security::strip_credentials(&mut headers);
         }
-        StatusCode::OK => {
-            // Server ignored Range and returned full 200 OK stream — reuse this response directly!
-            let total_bytes = parse_content_length(&resp.headers)
-                .or_else(|| head_info.as_ref().and_then(|h| h.total_bytes));
-            let validator = extract_strong_validator(&resp.headers, meta.expected_sha256)
-                .or_else(|| head_info.as_ref().and_then(|h| h.validator.clone()));
-            let filename = resolve_filename(
-                meta.explicit_filename.as_deref(),
-                resp.headers.get(CONTENT_DISPOSITION),
-                &resp.final_url,
-            );
-            let mime = parse_mime(&resp.headers);
-            let protocol = protocol_label(resp.version).to_string();
-            let identity =
-                build_resource_identity(&resp.final_url, validator.as_ref(), total_bytes);
-
-            Ok(HttpProbeOutcome {
-                meta: ProbeMetadata {
-                    final_url: resp.final_url.clone(),
-                    filename,
-                    mime,
-                    protocol,
-                    total_bytes,
-                    validator,
-                    supports_range_206: false,
-                    resumable: false,
-                    can_segment: false,
-                    identity,
-                },
-                prefetched_response: Some(resp),
-            })
+        if matches!(
+            resp.status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE
+        ) {
+            return Err(map_http_status_fault(&resp));
         }
-        StatusCode::RANGE_NOT_SATISFIABLE => {
-            // Check for empty file (`Content-Range: bytes */0`).
-            let unsatisfied = resp
-                .headers
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range);
-
-            if matches!(unsatisfied, Some(ContentRange::Unsatisfied { total: 0 })) {
-                let validator = extract_strong_validator(&resp.headers, meta.expected_sha256);
-                let filename = resolve_filename(
-                    meta.explicit_filename.as_deref(),
-                    resp.headers.get(CONTENT_DISPOSITION),
-                    &resp.final_url,
-                );
-                let mime = parse_mime(&resp.headers);
-                let protocol = protocol_label(resp.version).to_string();
-                let identity =
-                    build_resource_identity(&resp.final_url, validator.as_ref(), Some(0));
-                return Ok(HttpProbeOutcome {
-                    meta: ProbeMetadata {
-                        final_url: resp.final_url,
-                        filename,
-                        mime,
-                        protocol,
-                        total_bytes: Some(0),
-                        validator,
-                        supports_range_206: false,
-                        resumable: false,
-                        can_segment: false,
-                        identity,
-                    },
-                    prefetched_response: None,
-                });
-            }
-
-            // Otherwise fallback to plain GET without Range header.
-            let plain_req = HttpRequest {
-                method: Method::GET,
-                url: probe_url,
-                headers: base_headers,
-                body: None,
-                credential_partition: meta.credential_partition,
-                request_id: 3,
-            };
-            let plain_resp = execute_with_timeout(transport, plain_req, options.probe_timeout).await?;
-            check_probe_status(&plain_resp)?;
-
-            let total_bytes = parse_content_length(&plain_resp.headers);
-            let validator = extract_strong_validator(&plain_resp.headers, meta.expected_sha256);
-            let filename = resolve_filename(
-                meta.explicit_filename.as_deref(),
-                plain_resp.headers.get(CONTENT_DISPOSITION),
-                &plain_resp.final_url,
-            );
-            let mime = parse_mime(&plain_resp.headers);
-            let protocol = protocol_label(plain_resp.version).to_string();
-            let identity =
-                build_resource_identity(&plain_resp.final_url, validator.as_ref(), total_bytes);
-
-            Ok(HttpProbeOutcome {
-                meta: ProbeMetadata {
-                    final_url: plain_resp.final_url.clone(),
-                    filename,
-                    mime,
-                    protocol,
-                    total_bytes,
-                    validator,
-                    supports_range_206: false,
-                    resumable: false,
-                    can_segment: false,
-                    identity,
-                },
-                prefetched_response: Some(plain_resp),
-            })
+        if resp.status == StatusCode::OK {
+            target = resp.final_url;
+            crate::security::strip_cross_origin_headers(&mut headers, &url, &target);
+            head = resp.headers;
+            evidence.observe(&head)?;
         }
-        // Some CDNs (e.g. signed video edge nodes) reject `Range: bytes=0-0` or `If-Range`
-        // with 400/403/501 even after HEAD returned 200 OK; fall back to plain single-stream GET.
-        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_IMPLEMENTED
-            if head_info.is_some() =>
-        {
-            let plain_req = HttpRequest {
-                method: Method::GET,
-                url: probe_url,
-                headers: base_headers,
-                body: None,
-                credential_partition: meta.credential_partition,
-                request_id: 3,
-            };
-            let plain_resp =
-                execute_with_timeout(transport, plain_req, options.probe_timeout).await?;
-            check_probe_status(&plain_resp)?;
-
-            let total_bytes = parse_content_length(&plain_resp.headers)
-                .or_else(|| head_info.as_ref().and_then(|h| h.total_bytes));
-            let validator = extract_strong_validator(&plain_resp.headers, meta.expected_sha256)
-                .or_else(|| head_info.as_ref().and_then(|h| h.validator.clone()));
-            let filename = resolve_filename(
-                meta.explicit_filename.as_deref(),
-                plain_resp.headers.get(CONTENT_DISPOSITION),
-                &plain_resp.final_url,
-            );
-            let mime = parse_mime(&plain_resp.headers);
-            let protocol = protocol_label(plain_resp.version).to_string();
-            let identity =
-                build_resource_identity(&plain_resp.final_url, validator.as_ref(), total_bytes);
-
-            Ok(HttpProbeOutcome {
-                meta: ProbeMetadata {
-                    final_url: plain_resp.final_url.clone(),
-                    filename,
-                    mime,
-                    protocol,
-                    total_bytes,
-                    validator,
-                    supports_range_206: false,
-                    resumable: false,
-                    can_segment: false,
-                    identity,
-                },
-                prefetched_response: Some(plain_resp),
-            })
-        }
-        _ => Err(map_http_status_fault(&resp)),
     }
+    let head_validator = extract_strong_validator(&head, None);
+    let bounded = head_validator.is_some()
+        && parse_content_length(&head).is_some_and(|n| n >= options.min_segmented_bytes);
+    let mut first = headers.clone();
+    if get {
+        first.insert(
+            RANGE,
+            HeaderValue::from_static(if bounded { "bytes=0-0" } else { "bytes=0-" }),
+        );
+        if let Some(tag) = head_validator
+            .as_ref()
+            .and_then(StrongValidator::as_if_range_value)
+            && let Ok(value) = HeaderValue::from_str(tag)
+        {
+            first.insert(IF_RANGE, value);
+        }
+    }
+    let (mut resp, mut crossed) = execute_with_timeout(
+        transport,
+        request(meta.method.clone(), &target, first),
+        options.probe_timeout,
+    )
+    .await?;
+    if crossed {
+        crate::security::strip_credentials(&mut headers);
+    }
+    let empty = get
+        && resp.status == StatusCode::RANGE_NOT_SATISFIABLE
+        && resp
+            .headers
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range)
+            == Some(ContentRange::Unsatisfied { total: 0 });
+    if get
+        && (matches!(
+            resp.status,
+            StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED
+        ) || (resp.status == StatusCode::FORBIDDEN && !head.is_empty()))
+    {
+        (resp, crossed) = execute_with_timeout(
+            transport,
+            request(Method::GET, &target, headers.clone()),
+            options.probe_timeout,
+        )
+        .await?;
+        if resp.status == StatusCode::PARTIAL_CONTENT {
+            return Err(changed("Unexpected partial response"));
+        }
+    }
+    if crossed {
+        crate::security::strip_credentials(&mut headers);
+    }
+    if !empty {
+        check_probe_status(&resp)?;
+    }
+    crate::security::strip_cross_origin_headers(&mut headers, &target, &resp.final_url);
+    let partial = resp.status == StatusCode::PARTIAL_CONTENT;
+    let total_bytes = if empty {
+        Some(0)
+    } else if partial {
+        if !get {
+            return Err(changed("Unsolicited partial content"));
+        }
+        Some(check_range(
+            &resp.headers,
+            0,
+            bounded.then_some(1),
+            parse_content_length(&head),
+        )?)
+    } else {
+        parse_content_length(&resp.headers).or_else(|| parse_content_length(&head))
+    };
+    evidence.observe(&resp.headers)?;
+    let validator = if !meta.policy.chunks.is_empty() {
+        use sha2::{Digest, Sha256};
+        if total_bytes.map(pdm_core::chunk_count) != Some(meta.policy.chunks.len() as u64) {
+            return Err(changed("Chunk digest count does not match content length"));
+        }
+        Some(StrongValidator::ChunkHashes(
+            Sha256::digest(meta.policy.chunks.as_flattened()).into(),
+        ))
+    } else {
+        extract_strong_validator(&resp.headers, meta.expected_sha256).or(head_validator)
+    };
+    let disposition = resp
+        .headers
+        .get(CONTENT_DISPOSITION)
+        .or_else(|| head.get(CONTENT_DISPOSITION));
+    let filename = resolve_filename(
+        meta.explicit_filename.as_deref(),
+        disposition,
+        &resp.final_url,
+    );
+    let strict = options.require_strong_validator
+        || meta.policy.strict
+        || high_risk(&filename)
+        || high_risk(url.path())
+        || high_risk(resp.final_url.path())
+        || high_risk(&resolve_filename(None, disposition, &resp.final_url));
+    let resumable = partial && (validator.is_some() || !strict);
+    let can_segment = resumable && total_bytes.is_some_and(|n| n >= options.min_segmented_bytes);
+    let identity = build_resource_identity(&resp.final_url, validator.as_ref(), total_bytes);
+    let info = ProbeMetadata {
+        final_url: resp.final_url.clone(),
+        filename,
+        total_bytes,
+        validator,
+        identity,
+        mime: parse_mime(&resp.headers).or_else(|| parse_mime(&head)),
+        protocol: protocol_label(resp.version).into(),
+        supports_range_206: partial,
+        resumable,
+        can_segment,
+    };
+    let prefetched_response = if empty {
+        None
+    } else if partial && bounded {
+        let mut n = 0;
+        while let Some(data) = resp.body.next_chunk().await? {
+            n += data.len();
+            if n > 1 {
+                return Err(changed("Oversized probe body"));
+            }
+        }
+        if n != 1 {
+            return Err(changed("Short probe body"));
+        }
+        None
+    } else {
+        Some(resp)
+    };
+    Ok(HttpProbeOutcome {
+        meta: info,
+        prefetched_response,
+        headers,
+        evidence,
+    })
 }
 
 async fn execute_with_timeout(
     transport: &Arc<dyn HttpTransport>,
     req: HttpRequest,
     timeout: Duration,
-) -> Result<HttpResponse, Fault> {
-    tokio::time::timeout(timeout, transport.execute(req))
+) -> Result<(HttpResponse, bool), Fault> {
+    tokio::time::timeout(timeout, transport.execute_probe(req))
         .await
         .map_err(|_| Fault::new("PROBE_TIMEOUT", "HTTP probe request timed out", true))?
 }
@@ -739,14 +612,12 @@ fn check_probe_status(resp: &HttpResponse) -> Result<(), Fault> {
 pub fn map_http_status_fault(resp: &HttpResponse) -> Fault {
     let code = resp.status.as_u16();
     match resp.status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE => {
-            Fault::new(
-                "AUTH_EXPIRED",
-                format!("Source credentials or signed URL expired (HTTP {code})"),
-                true,
-            )
-            .with_upstream_status(code)
-        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE => Fault::new(
+            "AUTH_EXPIRED",
+            format!("Source credentials or signed URL expired (HTTP {code})"),
+            true,
+        )
+        .with_upstream_status(code),
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
             let mut fault = Fault::new(
                 "RATE_LIMITED",

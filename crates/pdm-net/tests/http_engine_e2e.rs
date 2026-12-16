@@ -652,6 +652,266 @@ fn sha256_matches_nist_abc_vector() {
     );
 }
 
+const D_SIZE: usize = 2 * 1024 * 1024;
+
+async fn compatibility_server(mode: Arc<AtomicUsize>) -> FixtureServer {
+    FixtureServer::start(Arc::new(move |req, mut stream| {
+        let behavior = mode.load(Ordering::Relaxed);
+        Box::pin(async move {
+            if req.method == "HEAD" {
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {D_SIZE}\r\n\r\n").as_bytes()).await;
+                return;
+            }
+            let (start, end) = parse_req_range(&req.headers, D_SIZE).unwrap();
+            let len = end - start + 1;
+            let first = len == D_SIZE;
+            let sampling = len <= 16384;
+            if !first && matches!(behavior, 200 | 416 | 403 | 503) {
+                let _ = stream.write_all(format!("HTTP/1.1 {behavior} Test\r\nContent-Length: 0\r\n\r\n").as_bytes()).await;
+                return;
+            }
+            let total = if behavior == 5 && !first { D_SIZE + 1 } else { D_SIZE };
+            let extra = match behavior {
+                8 if !first => "Content-Encoding: gzip\r\n",
+                9 if !first => "ETag: W/\"new\"\r\n",
+                _ => "ETag: W/\"old\"\r\n",
+            };
+            let hdr = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total}\r\n{extra}Connection: close\r\n\r\n");
+            if stream.write_all(hdr.as_bytes()).await.is_err() { return; }
+            let mut body = vec![0x62; len];
+            if sampling && ((behavior == 1 && start == 0) || (behavior == 2 && len == 4096)) { body[0] ^= 1; }
+            for chunk in body.chunks(32768) {
+                if !sampling { tokio::time::sleep(Duration::from_millis(5)).await; }
+                if stream.write_all(chunk).await.is_err() { return; }
+            }
+        })
+    })).await
+}
+
+fn compatibility_engine(meta: HttpRequestMeta) -> HttpEngine {
+    let mut config = fast_test_engine_config(8);
+    config.probe.require_strong_validator = false;
+    config.scheduler.ramp_eval_interval = Duration::from_secs(5);
+    make_local_engine(
+        config,
+        OriginGovernorConfig::default(),
+        Some(Arc::new(StaticRequestProvider { meta })),
+    )
+}
+
+fn context(host: Arc<TestHost>, store: Arc<dyn Store>) -> Context {
+    Context {
+        epoch: 1,
+        host,
+        store,
+        scratch: PathBuf::new(),
+    }
+}
+
+#[tokio::test]
+async fn d_segment_pause_sample_resume_preserves_part_on_tamper_and_network_error() {
+    use pdm_storage::{part_io::PartStore, path_util::task_staging_paths};
+    let mode = Arc::new(AtomicUsize::new(0));
+    let server = compatibility_server(mode.clone()).await;
+    let mut task = make_task(server.url("/asset.bin"), Some(4), None);
+    let dir = std::env::temp_dir().join(format!("pdm-sample-{:x?}", task.id));
+    std::fs::create_dir(&dir).unwrap();
+    task.destination = dir.join("asset.bin");
+    let paths = task_staging_paths(&task.destination, &task.id);
+    let store = Arc::new(PartStore::default());
+    let engine = compatibility_engine(Default::default());
+    let host = TestHost::new(None);
+    let prep = engine
+        .probe(&task, context(host.clone(), store.clone()))
+        .await
+        .unwrap();
+    assert!(prep.probe.resumable);
+    let running = tokio::spawn(prep.session.run(vec![]));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !host
+            .snapshots()
+            .iter()
+            .any(|s| s.active_connections == 2 && s.accepted_bytes >= 262144)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.set_intent(Intent::Pause);
+    assert_eq!(running.await.unwrap().unwrap(), Exit::Paused);
+    let original = std::fs::read(&paths.part).unwrap();
+    let checkpoint = std::fs::read(&paths.meta).unwrap();
+    for (behavior, code) in [
+        (1, "SOURCE_CHANGED"),
+        (2, "SOURCE_CHANGED"),
+        (503, "VERIFICATION_INCONCLUSIVE"),
+    ] {
+        mode.store(behavior, Ordering::Relaxed);
+        let prep = engine
+            .probe(&task, context(TestHost::new(None), store.clone()))
+            .await
+            .unwrap();
+        assert_eq!(prep.session.run(vec![]).await.unwrap_err().code, code);
+        assert!(std::fs::read(&paths.part).unwrap() == original);
+        assert_eq!(std::fs::read(&paths.meta).unwrap(), checkpoint);
+    }
+    mode.store(0, Ordering::Relaxed);
+    let host = TestHost::new(None);
+    let before = server.recorded().len();
+    let error = engine
+        .probe(&task, context(host.clone(), store.clone()))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "RATE_LIMITED");
+    assert_eq!(server.recorded().len(), before);
+    tokio::time::sleep(Duration::from_millis(error.retry_ms.unwrap() + 10)).await;
+    let prep = engine
+        .probe(&task, context(host.clone(), store))
+        .await
+        .unwrap();
+    assert_eq!(prep.session.run(vec![]).await.unwrap(), Exit::Completed);
+    assert_eq!(
+        host.snapshots().last().unwrap().integrity_state,
+        Some(pdm_core::progress::IntegrityState::SampleMatched)
+    );
+    let sampled: usize = server.recorded()[before..]
+        .iter()
+        .filter_map(|r| parse_req_range(&r.headers, D_SIZE))
+        .map(|(a, b)| b - a + 1)
+        .filter(|size| *size <= 16384)
+        .sum();
+    assert!((40960..=49152).contains(&sampled));
+    assert!(std::fs::read(&task.destination).unwrap() == vec![0x62; D_SIZE]);
+    std::fs::remove_file(task.destination).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[tokio::test]
+async fn d_worker_inconsistency_trips_all_leases() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let server = compatibility_server(mode.clone()).await;
+    let task = make_task(server.url("/asset.bin"), Some(4), None);
+    for behavior in [200, 5, 416, 8, 9] {
+        mode.store(behavior, Ordering::Relaxed);
+        let store = Arc::new(MemoryStore::new());
+        let engine = compatibility_engine(Default::default());
+        let prep = engine
+            .probe(&task, context(TestHost::new(None), store.clone()))
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), prep.session.run(vec![]))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "SOURCE_CHANGED");
+        let sink = store.sink_for_only();
+        assert!(!sink.is_published());
+        assert!(sink.inner.lock().unwrap().active_leases.is_empty());
+        assert_eq!(sink.durable_completed_units(), 0);
+    }
+}
+
+#[tokio::test]
+async fn risky_executable_and_global_strict_disable_sample_resume() {
+    let server = compatibility_server(Default::default()).await;
+    for (url, strict) in [
+        ("/app.ExE?token=one", false),
+        ("/x.%69so", false),
+        ("/movie.bin", true),
+    ] {
+        let mut meta = HttpRequestMeta::default();
+        meta.policy.strict = strict;
+        let engine = compatibility_engine(meta);
+        let task = make_task(server.url(url), Some(4), None);
+        let prep = engine
+            .probe(
+                &task,
+                context(TestHost::new(None), Arc::new(MemoryStore::new())),
+            )
+            .await
+            .unwrap();
+        assert!(!prep.probe.resumable);
+    }
+}
+
+#[tokio::test]
+async fn hot_profile_starts_four_workers_and_redirect_never_restores_credentials() {
+    let cdn = compatibility_server(Default::default()).await;
+    let location = cdn.url("/file");
+    let origin = FixtureServer::start(Arc::new(move |_, mut stream| {
+        let reply =
+            format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+        Box::pin(async move {
+            let _ = stream.write_all(reply.as_bytes()).await;
+        })
+    }))
+    .await;
+    let mut meta = HttpRequestMeta::default();
+    meta.headers
+        .insert(AUTHORIZATION, HeaderValue::from_static("Bearer original"));
+    meta.headers
+        .insert(COOKIE, HeaderValue::from_static("test=original"));
+    let profile = meta.policy.profile.clone();
+    let engine = compatibility_engine(meta);
+    for n in [2, 4] {
+        if n == 4 {
+            profile.lock().unwrap().safe_connections = 4;
+        }
+        let host = TestHost::new(None);
+        let task = make_task(origin.url(&format!("/file{n}")), Some(6), None);
+        let prep = engine
+            .probe(&task, context(host.clone(), Arc::new(MemoryStore::new())))
+            .await
+            .unwrap();
+        assert_eq!(prep.session.run(vec![]).await.unwrap(), Exit::Completed);
+        assert!(host.snapshots().iter().any(|s| s.active_connections == n));
+        let learned = profile.lock().unwrap();
+        assert_eq!(learned.safe_connections, n);
+        assert!(learned.rtt_ms.is_some());
+    }
+    assert!(
+        origin
+            .recorded()
+            .iter()
+            .all(|r| r.headers.contains_key("authorization") && r.headers.contains_key("cookie"))
+    );
+    assert!(cdn.recorded().len() > 4);
+    for r in cdn.recorded() {
+        assert!(r.headers.contains_key("range"));
+        assert!(!r.headers.contains_key("authorization") && !r.headers.contains_key("cookie"));
+    }
+}
+
+#[tokio::test]
+async fn chunk_hashes_allow_strict_resume_and_block_bad_units() {
+    let server = compatibility_server(Default::default()).await;
+    let task = make_task(server.url("/app.exe"), Some(4), None);
+    let mut meta = HttpRequestMeta::default();
+    meta.policy.chunks = vec![[0; 32]; D_SIZE / CHUNK_BYTES as usize].into();
+    let store = Arc::new(MemoryStore::new());
+    let engine = compatibility_engine(meta);
+    let prep = engine
+        .probe(&task, context(TestHost::new(None), store.clone()))
+        .await
+        .unwrap();
+    assert!(prep.probe.resumable);
+    assert_eq!(
+        prep.session.run(vec![]).await.unwrap_err().code,
+        "HASH_MISMATCH"
+    );
+    assert_eq!(store.sink_for_only().durable_completed_units(), 0);
+}
+
+#[test]
+fn validator_identity_includes_exact_resource_path() {
+    let key = |url: &str| pdm_net::build_resource_identity(&Url::parse(url).unwrap(),
+        Some(&pdm_net::StrongValidator::ETag("shared".into())), Some(8));
+    assert_ne!(key("https://example.org/one"), key("https://example.org/two"));
+    assert_eq!(key("https://example.org/one?sig=a"), key("https://example.org/one?sig=b"));
+}
+
 #[tokio::test]
 async fn a_multi_segment_work_stealing_6mib_sha256_exact() {
     let payload = Arc::new(deterministic_payload(6 * 1024 * 1024));
@@ -1066,6 +1326,7 @@ async fn e_post_download_with_content_type_and_rfc5987_filename() {
             expected_sha256: None,
             explicit_filename: None,
             credential_partition: 7,
+            ..Default::default()
         },
     });
 
@@ -1704,7 +1965,36 @@ async fn l_probe_falls_back_to_plain_get_when_range_rejected_after_head_200() {
         .await
         .expect("probe must fall back to plain GET when Range returns 403 after HEAD 200");
     assert!(!prep.probe.resumable);
-    let exit = prep.session.run(Vec::new()).await.expect("run plain fallback");
+    let exit = prep
+        .session
+        .run(Vec::new())
+        .await
+        .expect("run plain fallback");
     assert_eq!(exit, Exit::Completed);
-    assert_eq!(sha256(&store.sink_for_only().snapshot_bytes()), expected_hash);
+    assert_eq!(
+        sha256(&store.sink_for_only().snapshot_bytes()),
+        expected_hash
+    );
+}
+
+#[tokio::test]
+async fn single_use_206_keeps_original_stream_when_fanout_is_denied() {
+    let server = compatibility_server(Arc::new(AtomicUsize::new(403))).await;
+    let task = make_task(server.url("/asset.bin?sig=once"), Some(2), None);
+    let engine = compatibility_engine(Default::default());
+    let store = Arc::new(MemoryStore::new());
+    let prep = engine
+        .probe(&task, context(TestHost::new(None), store.clone()))
+        .await
+        .unwrap();
+    assert_eq!(prep.session.run(vec![]).await.unwrap(), Exit::Completed);
+    assert!(store.sink_for_only().snapshot_bytes() == vec![0x62; D_SIZE]);
+    assert_eq!(
+        server
+            .recorded()
+            .iter()
+            .filter(|r| r.headers["range"] == "bytes=0-")
+            .count(),
+        1
+    );
 }

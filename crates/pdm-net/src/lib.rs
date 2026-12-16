@@ -5,6 +5,7 @@
 pub mod alt_svc;
 pub mod engine;
 pub mod governor;
+mod integrity;
 pub mod h3_client;
 pub mod probe;
 pub mod scheduler;

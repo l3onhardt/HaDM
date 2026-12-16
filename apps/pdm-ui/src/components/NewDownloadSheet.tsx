@@ -1,13 +1,50 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AudioTrack, HttpHeaders, MediaContainer, MediaResolution, ProbeInfo, Row, TaskSource } from '../types/ipc';
 import { daemonClient } from '../lib/daemonClient';
-import { defaultPreferences, linkKind, manifestVariants, normalizeLink, preferredVariant } from '../lib/media';
+import { defaultPreferences, extractLinks, type ExtractedLink, linkKind, manifestVariants, normalizeLink, preferredVariant } from '../lib/media';
 import { DismissIcon, MagnetIcon, PlusIcon } from '../lib/icons';
 import { useI18n } from '../i18n';
 import type { PdmStore } from '../store/usePdmStore';
 import { DirectoryField } from './DirectoryField';
 import { MediaPreview } from './MediaPreview';
 import { QualityPicker } from './QualityPicker';
+
+const batchLabels = { http: 'HTTP', torrent: 'BT', magnet: 'BT', manifest: 'HLS', page: 'VIDEO' };
+
+function BatchPreview({ links, excluded, setExcluded }: {
+  links: ExtractedLink[];
+  excluded: Set<string>;
+  setExcluded: (urls: Set<string>) => void;
+}) {
+  const { t } = useI18n();
+  const selected = links.filter(link => !excluded.has(link.url)).length;
+  return <section className="rounded-xl border border-separator bg-grouped text-meta">
+    <div className="hairline-b flex items-center justify-between gap-2 px-3 py-2">
+      <strong className="text-body">{t('batchDetected', { count: links.length })}</strong>
+      <label className="flex items-center gap-2">
+        <input type="checkbox" checked={selected === links.length}
+          ref={node => { if (node) node.indeterminate = selected > 0 && selected < links.length; }}
+          onChange={e => setExcluded(new Set(e.target.checked ? [] : links.map(l => l.url)))} />
+        {t('selectAll')} · {selected}/{links.length}
+      </label>
+    </div>
+    <div className="scroll-quiet max-h-44 overflow-y-auto py-1">
+      {links.map(({ url, kind }) => <label key={url} className="flex cursor-pointer items-center gap-2 px-3 py-1.5 hover:bg-row-hover">
+        <input type="checkbox" checked={!excluded.has(url)} onChange={e => {
+          const next = new Set(excluded);
+          if (e.target.checked) next.delete(url);
+          else next.add(url);
+          setExcluded(next);
+        }} />
+        <span className="w-12 shrink-0 rounded-full bg-accent-tint py-0.5 text-center text-badge text-accent-text">
+          {kind === 'manifest' && /\.mpd$/i.test(new URL(url).pathname) ? 'DASH' : batchLabels[kind]}
+        </span>
+        <span className="truncate" title={url}>{url}</span>
+      </label>)}
+    </div>
+    {links.some(link => link.kind === 'page') && <p className="hairline-t px-3 py-2 text-fg-secondary">{t('batchVideo')}</p>}
+  </section>;
+}
 
 interface SourceResult {
   key: string;
@@ -43,8 +80,11 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   const fileInput = useRef<HTMLInputElement>(null);
   const seq = useRef(0);
   const submission = useRef<{ key: string; id: string } | null>(null);
-  const url = normalizeLink(input);
-  const kind = torrent ? 'torrent' : linkKind(url);
+  const batchLinks = useMemo(() => torrent ? [] : extractLinks(input), [input, torrent]);
+  const [excluded, setExcluded] = useState(new Set<string>());
+  const batch = batchLinks.length > 1;
+  const url = batchLinks.length === 1 ? batchLinks[0].url : normalizeLink(input);
+  const kind = torrent ? 'torrent' : batch ? null : linkKind(url);
   const headers: HttpHeaders = {};
   if (cookie.trim()) headers.cookie = cookie.trim();
   if (referer.trim()) headers.referer = referer.trim();
@@ -60,13 +100,16 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     const modal = dialog.current!;
     modal.showModal();
     if (store.droppedTorrent) readTorrent(store.droppedTorrent);
-    modal.querySelector('input')?.focus();
+    modal.querySelector<HTMLTextAreaElement>('#link')?.focus();
     return () => { modal.close(); seq.current++; };
   }, []);
 
   function changeSource(value: string) {
     seq.current++;
-    if (URL.canParse(url) && (!URL.canParse(value) || new URL(url).origin !== new URL(value).origin)) {
+    setExcluded(new Set());
+    const nextLinks = extractLinks(value);
+    const origins = new Set(batchLinks.map(link => new URL(link.url).origin));
+    if (!nextLinks.length || nextLinks.some(link => !origins.has(new URL(link.url).origin))) {
       setCookie('');
       setReferer('');
     }
@@ -81,7 +124,8 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     try {
       const value = await navigator.clipboard.readText();
       if (request !== seq.current) return;
-      if (linkKind(value)) changeSource(value.trim());
+      const links = extractLinks(value);
+      if (links.length) changeSource(links.map(link => link.url).join('\n'));
       else setFailure(t('invalidLink'));
     } catch { if (request === seq.current) setFailure(t('clipFail')); }
   }
@@ -119,7 +163,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     const timer = window.setTimeout(async () => {
       if (kind === 'page') return resolve();
       try {
-        const probe = await daemonClient.probe(url, torrent?.base64);
+        const probe = await daemonClient.probe(url, torrent?.base64, Object.keys(headers).length ? headers : undefined);
         if (!alive) return;
         if (kind === 'http' && /^(text\/html|application\/xhtml)/i.test(probe.mime ?? '')) return resolve();
         receive({ probe });
@@ -157,8 +201,67 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   const path = directory ?? settings?.default_dir ?? '';
   const problem = current?.error ?? resolution?.error;
   const error = problem ? errorText(problem, t('resolveFailed')) : manifest?.is_live ? t('live') :
-    media && !pending && !variant ? t('resolveFailed') : !kind && input.trim() ? t('invalidLink') : '';
-  const canSubmit = !!kind && !!current && !pending && !error && !busy && (!media || !!variant);
+    media && !pending && !variant ? t('resolveFailed') : !batch && !kind && input.trim() ? t('invalidLink') : '';
+  const canSubmit = !busy && (batch ? batchLinks.some(link => !excluded.has(link.url))
+    : !!kind && !!current && !pending && !error && (!media || !!variant));
+
+  async function createBatchPage(page: string, start: boolean) {
+    // The single-link session belongs to the interactive picker. Bound each batch lookup separately.
+    let state = await daemonClient.startMediaResolution({ url: page });
+    const id = state.resolution_id;
+    try {
+      for (let poll = 0; state.status === 'resolving' && poll < 16; poll++) {
+        await new Promise(resolve => window.setTimeout(resolve, 500));
+        state = await daemonClient.getMediaResolution(id);
+      }
+      if (state.status === 'resolving') throw new Error('RESOLVE_TIMEOUT');
+      const choice = state.status === 'ready' && state.plan && preferredVariant(state.plan.variants, prefs);
+      if (!choice) throw state.error ?? new Error('INVALID_TRACK_SELECTION');
+      return await daemonClient.createResolvedDownload({
+        resolution_id: id, revision: state.revision, variant_id: choice.id, audio_id: choice.audio_ids[0],
+        container: prefs.default_container, directory: path.trim() || undefined, start, request_id: crypto.randomUUID(),
+      });
+    } finally {
+      await daemonClient.cancelMediaResolution(id).catch(() => {});
+    }
+  }
+
+  async function submitBatch(start: boolean, limits: { max_connections?: number; speed_limit_Bps: number | null }) {
+    const created: Row[] = [];
+    const failures: { index: number; reason: string }[] = [];
+    for (const [index, link] of batchLinks.entries()) {
+      if (excluded.has(link.url)) continue;
+      try {
+        const { kind, url } = link;
+        if (kind === 'page') {
+          created.push(await createBatchPage(url, start));
+          continue;
+        }
+        let source: TaskSource;
+        if (kind === 'magnet') source = { type: 'magnet', uri: url };
+        else if (kind === 'torrent') source = { type: 'torrent', url };
+        else {
+          if (kind === 'http') {
+            const info = await daemonClient.probe(url, undefined, Object.keys(headers).length ? headers : undefined);
+            if (info.media || /^(text\/html|application\/xhtml)/i.test(info.mime ?? '')) {
+              created.push(await createBatchPage(url, start));
+              continue;
+            }
+          }
+          source = { type: 'http', url, headers };
+        }
+        created.push(await daemonClient.createTask({ source, start, directory: path.trim() || undefined, ...limits }));
+      } catch (error) {
+        failures.push({ index: index + 1, reason: errorText(error) });
+      }
+    }
+    if (created.length) store.downloadsCreated(created, start);
+    if (failures.length) {
+      const summary = t('batchFailures', { ok: created.length, failed: failures.length, ...failures[0] });
+      if (created.length) store.showToast(summary, 'error');
+      else { setFailure(summary); setBusy(false); }
+    }
+  }
 
   async function submit(start: boolean) {
     if (!canSubmit || !dialog.current) return;
@@ -170,6 +273,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     const common = { start, directory: path.trim() || undefined, filename: filename.trim() || undefined };
     const limits = { max_connections: Number(connections) || undefined, speed_limit_Bps: limit ? Math.round(Number(limit) * 1e6) : null };
     try {
+      if (batch) return await submitBatch(start, limits);
       let row: Row;
       if (resolution && plan && variant) {
         const payload = { ...common, resolution_id: resolution.resolution_id,
@@ -197,7 +301,9 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     onDragOver={e => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)}
     onDrop={e => { e.preventDefault(); setDragging(false); readTorrent(e.dataTransfer.files[0]); }}
     onKeyDown={e => {
-      if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.target instanceof HTMLInputElement && ['link', 'filename'].includes(e.target.name)) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !batch &&
+          ((e.target instanceof HTMLTextAreaElement && e.target.name === 'link') ||
+           (e.target instanceof HTMLInputElement && e.target.name === 'filename'))) {
         e.preventDefault(); void submit(true);
       }
     }}
@@ -215,8 +321,9 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
             <input ref={fileInput} hidden type="file" accept=".torrent,application/x-bittorrent" onChange={e => { readTorrent(e.target.files?.[0]); e.target.value = ''; }} />
             <button type="button" className="link flex items-center gap-1" title={t('torrentFile')} onClick={() => fileInput.current?.click()}><MagnetIcon size={14} />.torrent</button>
           </div>
-          <input id="link" name="link" autoComplete="off" placeholder={t('linkHint')} value={input} onChange={e => changeSource(e.target.value)} />
+          <textarea id="link" name="link" rows={batchLinks.length > 1 ? 3 : 1} spellCheck={false} autoComplete="off" placeholder={t('linkHint')} value={input} onChange={e => changeSource(e.target.value)} />
         </div>
+        {batch && <BatchPreview links={batchLinks} excluded={excluded} setExcluded={setExcluded} />}
         {pending && <p role="status" className="loading text-accent-text">{t(media ? 'resolving' : 'probing')}</p>}
         {(failure || error) && <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md bg-warning-tint p-3 text-warning-text">
           <span className="w-full break-words">{failure || error}</span>
@@ -228,7 +335,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
         {!media && probe && <p className="text-meta text-fg-secondary">{[probe.mime, probe.protocol?.toUpperCase(), formatBytes(probe.total_bytes)].filter(Boolean).join(' · ')}</p>}
         {variant && <QualityPicker variants={variants} variant={variant} audioTracks={tracks} audioId={audioId}
           containers={containers} container={container} onVariant={id => { setVariantId(id); setAudio(''); }} onAudio={setAudio} onContainer={setFormat} />}
-        <label className="block">{t('name')}<input name="filename" autoComplete="off" value={filename} onChange={e => setName(e.target.value)} /></label>
+        {!batch && <label className="block">{t('name')}<input name="filename" autoComplete="off" value={filename} onChange={e => setName(e.target.value)} /></label>}
         <div><p className="mb-1">{t('directory')}</p><DirectoryField label={t('directory')} value={path} onChange={setDirectory} onError={showError} /></div>
         <details>
           <summary className="cursor-pointer font-medium text-accent-text">{t('more')}</summary>
@@ -242,6 +349,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
               <label>Cookie<input type="password" autoComplete="off" value={cookie} onChange={e => { setFailure(''); setCookie(e.target.value); }} /></label>
             </>}
           </div>
+          {batch && <p className="mt-2 text-meta text-fg-secondary">{t('batchHeaders')}</p>}
         </details>
       </fieldset>
     </div>

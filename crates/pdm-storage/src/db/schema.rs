@@ -8,7 +8,7 @@ use super::DbError;
 use super::dpapi::{protect_envelope, purpose};
 
 /// Highest SQLite schema version supported by this binary.
-pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 2;
+pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 4;
 
 /// Additive v1 -> v2 migration adding Phase 4 BitTorrent transfer/privacy/sequential columns
 /// and Phase 3 typed settings columns (`http3_enabled`, `tls_profile`, `launch_at_startup`).
@@ -347,6 +347,30 @@ pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<u32, DbE
         tx.commit()?;
     }
 
+    if current < 3 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE task_files (
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            file_id BLOB NOT NULL CHECK(length(file_id)=24),
+            directory INTEGER NOT NULL,
+            published INTEGER NOT NULL,
+            PRIMARY KEY(task_id, path)
+        ) STRICT;")?;
+        tx.pragma_update(None, "user_version", 3u32)?;
+        tx.commit()?;
+    }
+    if current < 4 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch("ALTER TABLE tasks ADD COLUMN integrity_state TEXT;
+            ALTER TABLE tasks ADD COLUMN diagnostic_code TEXT;
+            ALTER TABLE tasks ADD COLUMN diagnostic_hint TEXT;
+            ALTER TABLE tasks ADD COLUMN staging_path TEXT;
+            DROP INDEX IF EXISTS task_queue;
+            CREATE INDEX task_queue ON tasks(priority DESC, queue_pos, created_ms, id) WHERE status='queued';")?;
+        tx.pragma_update(None, "user_version", 4u32)?;
+        tx.commit()?;
+    }
     verify_integrity(conn)?;
     Ok(MAX_SUPPORTED_SCHEMA_VERSION)
 }

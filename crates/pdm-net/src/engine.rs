@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http::header::{CONTENT_RANGE, HeaderValue, IF_RANGE, RANGE};
+use http::header::{HeaderValue, IF_RANGE, RANGE};
 use http::{HeaderMap, Method, StatusCode};
 use pdm_core::{
     CHUNK_BYTES, Context, Exit, Fault, Host, Intent, Layout, Op, Prepared, ProbeResult,
@@ -21,13 +21,44 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::governor::{OriginGovernor, OriginGovernorConfig, OriginKey};
+use crate::integrity::{SampleVerifier, inconclusive, verify_chunk};
 use crate::probe::{
-    ContentRange, HttpRequestMeta, ProbeMetadata, ProbeOptions, RequestContextProvider,
-    StrongValidator, map_http_status_fault, parse_content_range, parse_retry_after,
+    HttpRequestMeta, ProbeMetadata, ProbeOptions, RequestContextProvider, ResponseEvidence,
+    StrongValidator, changed, check_range, map_http_status_fault, parse_retry_after,
     probe_http_resource,
 };
+use crate::probe::{PerformanceProfile, build_resource_identity, high_risk};
 use crate::scheduler::{LeaseIssue, RangeScheduler, RequestLease, SchedulerConfig};
-use crate::security::sanitize_client_headers;
+use pdm_core::progress::IntegrityState;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+impl PerformanceProfile {
+    fn success(&mut self, protocol: &str, rtt: Duration, active: usize) {
+        if self.backoff_until_ms.is_some_and(|until| until > now_ms()) {
+            return;
+        }
+        self.backoff_until_ms = None;
+        self.safe_connections = self.safe_connections.max(active.clamp(1, 32) as u8);
+        self.h2 = Some(self.h2 == Some(true) || protocol == "h2");
+        self.h3 = Some(self.h3 == Some(true) || protocol == "h3");
+        let sample = rtt.as_millis().clamp(1, 60000) as u64;
+        self.rtt_ms = Some(
+            self.rtt_ms
+                .map_or(sample, |old| (old.saturating_mul(3) + sample) / 4),
+        );
+    }
+
+    pub(crate) fn throttle(&mut self, wait: Duration, cap: usize) {
+        self.safe_connections = cap.clamp(1, 32) as u8;
+        self.backoff_until_ms = Some(now_ms() + wait.as_millis().min(86400000) as i64);
+    }
+}
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, protocol_label};
 
 /// Shared HTTP services injected into `HttpEngine` and `MediaEngine`.
@@ -167,15 +198,83 @@ impl ProtocolEngine for HttpEngine {
                 HttpRequestMeta::default()
             };
 
-            let outcome = probe_http_resource(
-                &self.services.transport,
-                url,
-                &req_meta,
-                &self.config.probe,
-            )
-            .await?;
-
+            let mut req_meta = req_meta;
+            let options = &self.config.probe;
+            let origin = url.origin().ascii_serialization();
+            let history = {
+                let mut profile = req_meta.policy.profile.lock().unwrap();
+                if profile.origin != origin {
+                    *profile = PerformanceProfile {
+                        origin,
+                        ..Default::default()
+                    };
+                }
+                profile.clone()
+            };
+            if let Some(until) = history.backoff_until_ms.filter(|until| *until > now_ms()) {
+                return Err(Fault::new("RATE_LIMITED", "Origin is backing off", true)
+                    .with_retry_ms((until - now_ms()).max(0) as u64));
+            }
+            let start = Instant::now();
+            let mut outcome =
+                probe_http_resource(&self.services.transport, url.clone(), &req_meta, options)
+                    .await
+                    .inspect_err(|err| {
+                        if matches!(err.upstream_status, Some(429 | 503)) {
+                            req_meta.policy.profile.lock().unwrap().throttle(
+                                Duration::from_millis(err.retry_ms.unwrap_or(1000)),
+                                usize::from(history.safe_connections / 2),
+                            );
+                        }
+                    })?;
             let output_path = resolve_output_path(&task.destination, &outcome.meta.filename);
+            let info = &mut outcome.meta;
+            if info.validator.is_none() && high_risk(&output_path.to_string_lossy()) {
+                info.resumable = false;
+                info.can_segment = false;
+            }
+            // Bind the checkpoint to the original task path. Explicit refresh may
+            // change its locator, but the validator/digest and length still have to match.
+            let scope = req_meta
+                .policy
+                .original_scope
+                .as_deref()
+                .and_then(|s| Url::parse(s).ok())
+                .unwrap_or(url);
+            if info.validator.is_some() {
+                info.identity =
+                    build_resource_identity(&scope, info.validator.as_ref(), info.total_bytes);
+            }
+            req_meta.headers = outcome.headers;
+            let key = OriginKey::from_url(&info.final_url, &self.config.proxy_route);
+            let mut config = self.config.clone();
+            if info.validator.is_none() {
+                config.scheduler.max_workers = config.scheduler.max_workers.min(8);
+                config.scheduler.initial_concurrency = 2;
+            }
+            if outcome.prefetched_response.is_some() && info.can_segment {
+                config.scheduler.initial_concurrency = config.scheduler.initial_concurrency.max(2);
+            }
+            if history.safe_connections > 1 || history.backoff_until_ms.is_some() {
+                config.scheduler.initial_concurrency = history.safe_connections.max(1).into();
+                self.governor.warm_start(
+                    &key,
+                    config.scheduler.initial_concurrency,
+                    history.h2 == Some(true) || history.h3 == Some(true),
+                );
+            }
+            req_meta
+                .policy
+                .profile
+                .lock()
+                .unwrap()
+                .success(&info.protocol, start.elapsed(), 1);
+            let integrity = match info.validator {
+                Some(StrongValidator::ETag(_) | StrongValidator::LastModified(_)) => {
+                    IntegrityState::ValidatorMatched
+                }
+                _ => IntegrityState::Unverified,
+            };
             let unit_count = outcome.meta.total_bytes.map(chunk_count);
 
             let probe_result = ProbeResult {
@@ -193,7 +292,9 @@ impl ProtocolEngine for HttpEngine {
                 cx,
                 services: self.services.clone(),
                 governor: Arc::clone(&self.governor),
-                config: self.config.clone(),
+                config,
+                integrity,
+                evidence: outcome.evidence,
                 global_limiter: Arc::clone(&self.global_limiter),
                 request_context: self.request_context.clone(),
                 probe: outcome.meta,
@@ -225,6 +326,8 @@ fn resolve_output_path(destination: &Path, probed_filename: &str) -> PathBuf {
 
 /// Active HTTP transfer session created by `HttpEngine::probe`.
 pub struct HttpSession {
+    integrity: IntegrityState,
+    evidence: ResponseEvidence,
     task: TaskDescriptor,
     cx: Context,
     services: HttpServices,
@@ -241,6 +344,8 @@ pub struct HttpSession {
 
 #[derive(Clone)]
 struct ActiveSource {
+    chunks: Arc<[[u8; 32]]>,
+    profile: Arc<Mutex<PerformanceProfile>>,
     url: Url,
     headers: HeaderMap,
     validator: Option<StrongValidator>,
@@ -299,6 +404,9 @@ impl RefreshCoordinator {
 }
 
 struct SegmentedState {
+    first_response: Option<HttpResponse>,
+    split_ready: watch::Sender<bool>,
+    evidence: ResponseEvidence,
     scheduler: RangeScheduler,
     overview: SegmentOverview,
     durable_bytes: u64,
@@ -332,15 +440,13 @@ impl HttpSession {
         let watcher_host = Arc::clone(&self.cx.host);
         let watcher_ctrl = Arc::clone(&control);
         let initial_rev = ctrl_now.rev;
-        let watcher_handle = tokio::spawn(async move {
+        let mut watchers = JoinSet::new();
+        watchers.spawn(async move {
             let mut last_rev = initial_rev;
             while let Ok(next) = watcher_host.changed(last_rev).await {
                 last_rev = next.rev;
                 {
-                    let mut tb = watcher_ctrl
-                        .task_limiter
-                        .lock()
-                        .expect("task limiter lock");
+                    let mut tb = watcher_ctrl.task_limiter.lock().expect("task limiter lock");
                     tb.set_rate(next.speed_limit_bps);
                 }
                 let _ = watcher_ctrl.source_rev_tx.send(next.source_rev);
@@ -363,10 +469,45 @@ impl HttpSession {
             self.probe.total_bytes,
             Some(CHUNK_BYTES),
         );
+        let url = &self.probe.final_url;
+        let legacy_identity = self
+            .probe
+            .validator
+            .as_ref()
+            .filter(|_| self.request_meta.policy.original_scope.is_none())
+            .map(|validator| {
+                let size = self
+                    .probe
+                    .total_bytes
+                    .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+                format!(
+                    "http:v1|{}://{}:{}|{}|{size}",
+                    url.scheme(),
+                    url.host_str().unwrap_or_default(),
+                    url.port_or_known_default().unwrap_or(0),
+                    validator.identity_tag()
+                )
+                .into_bytes()
+            });
         let sink = self
             .cx
             .store
-            .open(self.probe.identity.clone(), layout)
+            .open_for_task(
+                pdm_core::storage::StoreRequest {
+                    resume_policy: Some(pdm_core::storage::ResumePolicy {
+                        strong: self.probe.validator.is_some(),
+                        legacy_identity,
+                        confirm_sample_resume: self.probe.resumable
+                            && self.request_meta.policy.confirm_sample_resume,
+                    }),
+                    task_id: self.task.id,
+                    execution_epoch: self.cx.epoch,
+                    resource_identity: self.probe.identity.clone(),
+                    expected_sha256: self.request_meta.expected_sha256,
+                    directory_root: None,
+                },
+                layout,
+            )
             .await;
 
         let result = match sink {
@@ -374,7 +515,7 @@ impl HttpSession {
             Err(err) => Err(err),
         };
 
-        watcher_handle.abort();
+        watchers.shutdown().await;
         result
     }
 
@@ -385,6 +526,64 @@ impl HttpSession {
     ) -> Result<Exit, Fault> {
         let ledger = sink.resume().await?;
 
+        let resumed = ledger.bits.iter().any(|b| *b != 0);
+        if resumed && self.probe.supports_range_206 {
+            self.prefetched_response = None;
+        }
+        if resumed && !self.request_meta.policy.chunks.is_empty() {
+            let total = self.probe.total_bytes.unwrap();
+            for unit in 0..chunk_count(total) {
+                if ledger
+                    .bits
+                    .get((unit / 8) as usize)
+                    .is_some_and(|b| b & (1 << (unit % 8)) != 0)
+                {
+                    let span = unit * CHUNK_BYTES..((unit + 1) * CHUNK_BYTES).min(total);
+                    let data = sink.read(span).await?;
+                    verify_chunk(&self.request_meta.policy.chunks, unit, &data)?;
+                }
+                if let Some(exit) = control.stop_reason() {
+                    return Ok(exit);
+                }
+            }
+        }
+        if resumed && self.probe.validator.is_none() {
+            if !self.probe.resumable {
+                return Err(if self.probe.supports_range_206 {
+                    Fault::new(
+                        "SOURCE_IDENTITY_UNVERIFIED",
+                        "Strict resume requires a digest or a strong validator",
+                        false,
+                    )
+                } else {
+                    inconclusive()
+                });
+            }
+            if self.request_meta.policy.original_scope.is_some()
+                && !self.request_meta.policy.confirm_sample_resume
+            {
+                return Err(Fault::new(
+                    "SOURCE_IDENTITY_UNVERIFIED",
+                    "Confirm sample verification before changing source",
+                    false,
+                ));
+            }
+            let mut verifier = SampleVerifier {
+                transport: &self.services.transport,
+                url: &self.probe.final_url,
+                headers: &self.request_meta.headers,
+                partition: self.request_meta.credential_partition,
+                evidence: &mut self.evidence,
+                timeout: self.config.probe.probe_timeout,
+                profile: &self.request_meta.policy.profile,
+            };
+            let mut stop = control.stop_rx.clone();
+            tokio::select! {
+                _ = stop.changed() => return Ok(control.stop_reason().unwrap_or(Exit::Cancelled)),
+                res = verifier.verify(sink.as_ref(), &ledger.bits, self.probe.total_bytes.unwrap()) => res?,
+            }
+            self.integrity = IntegrityState::SampleMatched;
+        }
         // Fast-path for 0-byte empty resources.
         if self.probe.total_bytes == Some(0) {
             sink.checkpoint(Some(0)).await?;
@@ -403,14 +602,19 @@ impl HttpSession {
         let origin = OriginKey::from_url(&self.probe.final_url, &self.config.proxy_route);
         let active_source = Arc::new(RwLock::new(ActiveSource {
             url: self.probe.final_url.clone(),
-            headers: sanitize_client_headers(&self.request_meta.headers),
+            headers: self.request_meta.headers.clone(),
+            chunks: self.request_meta.policy.chunks.clone(),
+            profile: self.request_meta.policy.profile.clone(),
             validator: self.probe.validator.clone(),
             origin,
             source_rev: self.source_rev,
         }));
 
-        if self.probe.can_segment
-            && self.prefetched_response.is_none()
+        let split_first_response = self.task.max_connections != Some(1)
+            && self.config.scheduler.max_workers > 1
+            && self.config.scheduler.initial_concurrency > 1;
+        if (self.probe.can_segment || (resumed && self.probe.resumable))
+            && (self.prefetched_response.is_none() || split_first_response)
             && let Some(total_bytes) = self.probe.total_bytes
         {
             return self
@@ -418,14 +622,12 @@ impl HttpSession {
                 .await;
         }
 
-        self.run_single_stream(sink, &ledger.bits, active_source, control)
-            .await
+        self.run_single_stream(sink, active_source, control).await
     }
 
     async fn run_single_stream(
         &mut self,
         sink: Arc<dyn Sink>,
-        resume_bits: &[u8],
         active_source: Arc<RwLock<ActiveSource>>,
         control: Arc<SharedControl>,
     ) -> Result<Exit, Fault> {
@@ -433,54 +635,19 @@ impl HttpSession {
         let mut overview = total_bytes.map(SegmentOverview::new);
         let mut seq = 1u64;
 
-        // Determine contiguous completed prefix for resumable single-stream downloads.
-        let mut resume_unit = 0u64;
-        if self.probe.resumable
-            && self.prefetched_response.is_none()
-            && let Some(total) = total_bytes
-        {
-            let total_units = chunk_count(total);
-            while resume_unit < total_units {
-                let idx = (resume_unit / 8) as usize;
-                if idx < resume_bits.len()
-                    && (resume_bits[idx] & (1u8 << (resume_unit % 8))) != 0
-                {
-                    if let Some(ov) = overview.as_mut() {
-                        let s = resume_unit * CHUNK_BYTES;
-                        let e = ((resume_unit + 1) * CHUNK_BYTES).min(total);
-                        ov.mark_completed_span(s, e);
-                    }
-                    resume_unit += 1;
-                } else {
-                    break;
-                }
-            }
-            if resume_unit >= total_units {
-                sink.checkpoint(Some(total)).await?;
-                sink.publish().await?;
-                self.emit_terminal_snapshot(
-                    TaskStatus::Completed,
-                    Some(total),
-                    total,
-                    total,
-                    0,
-                    &self.probe.protocol,
-                );
-                return Ok(Exit::Completed);
-            }
-        }
-
-        let mut offset = resume_unit * CHUNK_BYTES;
-        let mut durable_bytes = offset;
+        // Durable resumes always use the bitmap scheduler, even at concurrency one.
+        let mut offset = 0u64;
+        let mut durable_bytes = 0u64;
         let mut wire_bytes = 0u64;
-        let mut unit_idx = resume_unit;
+        let mut unit_idx = 0u64;
         let mut resp_opt = self.prefetched_response.take();
         let mut retries = 0u32;
 
         loop {
             if let Some(exit) = control.stop_reason() {
                 if exit == Exit::Paused {
-                    let _ = sink.checkpoint(None).await;
+                    sink.checkpoint(None).await?;
+                    durable_bytes = offset;
                 }
                 self.emit_terminal_snapshot(
                     if exit == Exit::Paused {
@@ -505,13 +672,7 @@ impl HttpSession {
                     .await
                 {
                     Ok(p) => Some(p),
-                    Err(_) => {
-                        let exit = control.stop_reason().unwrap_or(Exit::Cancelled);
-                        if exit == Exit::Paused {
-                            let _ = sink.checkpoint(None).await;
-                        }
-                        return Ok(exit);
-                    }
+                    Err(_) => continue,
                 }
             } else {
                 None
@@ -521,7 +682,7 @@ impl HttpSession {
                 prefetched
             } else {
                 let mut headers = src.headers.clone();
-                if offset > 0 && self.probe.resumable {
+                if self.probe.resumable {
                     if let Ok(hv) = HeaderValue::from_str(&format!("bytes={offset}-")) {
                         headers.insert(RANGE, hv);
                     }
@@ -556,28 +717,15 @@ impl HttpSession {
 
             match resp.status {
                 StatusCode::OK => {
-                    if offset > 0 {
-                        // Server ignored Range or validator changed -> restart from 0 cleanly.
-                        offset = 0;
-                        unit_idx = 0;
-                        overview = total_bytes.map(SegmentOverview::new);
+                    if self.probe.resumable {
+                        return Err(changed("Range resume returned 200"));
                     }
                 }
                 StatusCode::PARTIAL_CONTENT => {
-                    // Verify Content-Range starts at `offset`.
-                    let cr = resp
-                        .headers
-                        .get(CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_content_range);
-                    if !matches!(cr, Some(ContentRange::Range { start, .. }) if start == offset) {
-                        return Err(Fault::new(
-                            "SOURCE_CHANGED",
-                            "Upstream Content-Range did not match requested resume offset",
-                            false,
-                        ));
-                    }
+                    check_range(&resp.headers, offset, None, total_bytes)?;
+                    self.evidence.observe(&resp.headers)?;
                 }
+                StatusCode::RANGE_NOT_SATISFIABLE => return Err(changed("Range no longer satisfiable")),
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
                     let retry_after = parse_retry_after(&resp.headers);
                     let decision = self.governor.record_rate_limit(
@@ -585,8 +733,12 @@ impl HttpSession {
                         resp.status.as_u16(),
                         retry_after,
                     );
+                    src.profile.lock().unwrap().throttle(decision.backoff, decision.new_cap);
                     seq += 1;
                     self.cx.host.report(ProgressSnapshot {
+                        integrity_state: Some(self.integrity),
+                        diagnostic_code: None,
+                        diagnostic_hint: None,
                         id: self.task.id,
                         epoch: self.cx.epoch,
                         seq,
@@ -658,6 +810,9 @@ impl HttpSession {
                         }
 
                         let chunk_len = chunk.len() as u64;
+                        if total_bytes.is_some_and(|total| offset + buf.len() as u64 + chunk_len > total) {
+                            return Err(changed("Response exceeded declared length"));
+                        }
                         wire_bytes = wire_bytes.saturating_add(chunk_len);
                         bytes_in_tick = bytes_in_tick.saturating_add(chunk_len);
                         self.governor
@@ -667,6 +822,7 @@ impl HttpSession {
                         while buf.len() >= CHUNK_BYTES as usize {
                             let remainder = buf.split_off(CHUNK_BYTES as usize);
                             let write_buf = std::mem::replace(&mut buf, remainder);
+                            verify_chunk(&src.chunks, unit_idx, &write_buf)?;
                             let write_len = write_buf.len() as u64;
                             let lease = sink.claim(offset..(offset + write_len)).await?;
                             let write_res = sink.write(lease, offset, write_buf).await;
@@ -722,6 +878,9 @@ impl HttpSession {
                                 }
                             });
                             self.cx.host.report(ProgressSnapshot {
+                                integrity_state: Some(self.integrity),
+                                diagnostic_code: None,
+                                diagnostic_hint: None,
                                 id: self.task.id,
                                 epoch: self.cx.epoch,
                                 seq,
@@ -755,7 +914,11 @@ impl HttpSession {
                     }
                     Ok(None) => {
                         // Clean EOF: flush any trailing partial unit (< 64 KiB).
+                        if total_bytes.is_some_and(|n| offset + buf.len() as u64 != n) {
+                            return Err(changed("Short response body"));
+                        }
                         if !buf.is_empty() {
+                            verify_chunk(&src.chunks, unit_idx, &buf)?;
                             let write_len = buf.len() as u64;
                             let lease = sink.claim(offset..(offset + write_len)).await?;
                             match sink.write(lease, offset, buf).await {
@@ -855,6 +1018,10 @@ impl HttpSession {
         control: Arc<SharedControl>,
     ) -> Result<Exit, Fault> {
         let mut sched_cfg = self.config.scheduler.clone();
+        sched_cfg.unit_bytes = CHUNK_BYTES;
+        if !self.probe.can_segment {
+            sched_cfg.max_workers = 1;
+        }
         let task_max_conns = self
             .task
             .max_connections
@@ -905,6 +1072,16 @@ impl HttpSession {
         let initial_accepted = scheduler.accepted_bytes();
         let initial_target = scheduler.target_concurrency();
         let state = Arc::new(Mutex::new(SegmentedState {
+            split_ready: watch::channel(
+                initial_target == 1
+                    || self
+                        .governor
+                        .current_cap(&active_source.read().await.origin)
+                        == 1,
+            )
+            .0,
+            evidence: self.evidence.clone(),
+            first_response: self.prefetched_response.take(),
             scheduler,
             overview,
             durable_bytes: initial_accepted,
@@ -1037,6 +1214,9 @@ impl HttpSession {
                         guard.overview.clear_dirty();
 
                         let snap = ProgressSnapshot {
+                            integrity_state: Some(self.integrity),
+                            diagnostic_code: None,
+                            diagnostic_hint: None,
                             id: self.task.id,
                             epoch: self.cx.epoch,
                             seq: guard.telemetry_seq,
@@ -1085,7 +1265,7 @@ impl HttpSession {
                         spawned_slots += 1;
                     }
 
-                    if need_checkpoint {
+                    if need_checkpoint && !*control.stop_rx.borrow() {
                         let accepted_now = state.lock().expect("state lock").scheduler.accepted_bytes();
                         if sink.checkpoint(None).await.is_ok() {
                             let mut guard = state.lock().expect("state lock");
@@ -1120,6 +1300,27 @@ impl HttpSession {
             )
         };
 
+        if let Some(fault) = fatal {
+            if fault.code == "AUTH_EXPIRED" && accepted == 0 && control.stop_reason().is_none() {
+                self.prefetched_response = state.lock().unwrap().first_response.take();
+                if self.prefetched_response.is_some() {
+                    control.stop_tx.send_replace(false);
+                    return self.run_single_stream(sink, active_source, control).await;
+                }
+            }
+            if fault.code != "SOURCE_CHANGED" {
+                sink.checkpoint(None).await?;
+                self.emit_terminal_snapshot(
+                    TaskStatus::Failed,
+                    Some(total_bytes),
+                    accepted,
+                    accepted,
+                    wire,
+                    &final_proto,
+                );
+            }
+            return Err(fault);
+        }
         if let Some(exit) = control.stop_reason() {
             if exit == Exit::Paused {
                 sink.checkpoint(None).await?;
@@ -1137,11 +1338,6 @@ impl HttpSession {
                 &final_proto,
             );
             return Ok(exit);
-        }
-
-        if let Some(fault) = fatal {
-            let _ = sink.checkpoint(None).await;
-            return Err(fault);
         }
 
         if is_complete {
@@ -1184,6 +1380,9 @@ impl HttpSession {
             let mut guard = state.lock().expect("state lock");
             guard.stall_tokens.insert(slot, stall_tx);
             guard.scheduler.ensure_worker(slot, Instant::now());
+            if let Some(ms) = self.request_meta.policy.profile.lock().unwrap().rtt_ms {
+                guard.scheduler.seed_rtt(slot, ms);
+            }
         }
 
         let transport = Arc::clone(&self.services.transport);
@@ -1242,6 +1441,12 @@ impl HttpSession {
             ov.encode_base64()
         });
         self.cx.host.report(ProgressSnapshot {
+            integrity_state: Some(if status == TaskStatus::Completed &&
+                (self.request_meta.expected_sha256.is_some() || !self.request_meta.policy.chunks.is_empty()) {
+                IntegrityState::HashVerified
+            } else { self.integrity }),
+            diagnostic_code: None,
+            diagnostic_hint: None,
             id: self.task.id,
             epoch: self.cx.epoch,
             seq: u64::MAX,
@@ -1294,7 +1499,16 @@ async fn worker_loop(
 
         let issue = {
             let mut guard = state.lock().expect("state lock");
-            guard.scheduler.issue_next_window(slot, Instant::now())
+            if guard.scheduler.is_complete() {
+                LeaseIssue::Completed
+            } else if usize::from(slot) >= guard.scheduler.target_concurrency()
+                && guard
+                    .scheduler
+                    .worker_plan(slot)
+                    .is_none_or(|w| w.issued_until_unit >= w.planned_end_unit)
+            {
+                LeaseIssue::NoWorkAvailable
+            } else { guard.scheduler.issue_next_window(slot, Instant::now()) }
         };
 
         let lease = match issue {
@@ -1356,6 +1570,9 @@ async fn worker_loop(
         )
         .await;
 
+        if let LeaseOutcome::FatalError(err) = &outcome {
+            trip(&state, &control, err.clone());
+        }
         drop(permit);
 
         match outcome {
@@ -1367,12 +1584,6 @@ async fn worker_loop(
                 }
                 work_notify.notify_waiters();
             }
-            LeaseOutcome::PartialCompleted => {
-                retries = 0;
-                // Server capped the 206 response below the requested window; return unaccepted
-                // tail units to the scheduler without penalizing OriginGovernor or retry budget.
-                abandon_scheduler_lease(&state, slot, lease.lease_id, &work_notify);
-            }
             LeaseOutcome::Stopped => {
                 abandon_scheduler_lease(&state, slot, lease.lease_id, &work_notify);
                 return Ok(());
@@ -1382,6 +1593,7 @@ async fn worker_loop(
                 retry_after,
             } => {
                 let decision = governor.record_rate_limit(&src.origin, status, retry_after);
+                src.profile.lock().unwrap().throttle(decision.backoff, decision.new_cap);
                 abandon_scheduler_lease(&state, slot, lease.lease_id, &work_notify);
                 emit_transient_throttle_snapshot(
                     &host,
@@ -1442,9 +1654,13 @@ async fn worker_loop(
     }
 }
 
+fn trip(state: &Mutex<SegmentedState>, control: &SharedControl, fault: Fault) {
+    state.lock().unwrap().fatal_fault.get_or_insert(fault);
+    control.stop_tx.send_replace(true);
+}
+
 enum LeaseOutcome {
     Completed,
-    PartialCompleted,
     Stopped,
     RateLimited {
         status: u16,
@@ -1507,21 +1723,50 @@ async fn execute_lease_window(
     }
     let sent_at = Instant::now();
 
-    let resp_res = tokio::select! {
-        biased;
-        _ = stop_rx.changed() => {
-            if *stop_rx.borrow() {
+    let first = if lease.start_byte == 0 {
+        // Keep the original response available for a single-use signed URL
+        // until another request actually proves that fan-out is possible.
+        let gate = {
+            let guard = state.lock().unwrap();
+            guard
+                .first_response
+                .as_ref()
+                .map(|_| guard.split_ready.subscribe())
+        };
+        if let Some(mut gate) = gate
+            && !*gate.borrow_and_update()
+        {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => return LeaseOutcome::Stopped,
+                _ = gate.changed() => {},
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            }
+        }
+        state.lock().unwrap().first_response.take()
+    } else {
+        None
+    };
+    let prefetched = first.is_some();
+    let resp_res = if let Some(response) = first {
+        Ok(response)
+    } else {
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return LeaseOutcome::Stopped;
+                }
                 return LeaseOutcome::Stopped;
             }
-            return LeaseOutcome::Stopped;
-        }
-        changed = stall_rx.changed() => {
-            if changed.is_ok() && *stall_rx.borrow() == lease.lease_id {
+            changed = stall_rx.changed() => {
+                if changed.is_ok() && *stall_rx.borrow() == lease.lease_id {
+                    return LeaseOutcome::Stalled;
+                }
                 return LeaseOutcome::Stalled;
             }
-            return LeaseOutcome::Stalled;
+            r = transport.execute(req) => r,
         }
-        r = transport.execute(req) => r,
     };
 
     let mut resp = match resp_res {
@@ -1538,40 +1783,35 @@ async fn execute_lease_window(
     let rtt = sent_at.elapsed();
     let proto = protocol_label(resp.version).to_string();
 
-    let server_end_excl = match resp.status {
+    match resp.status {
         StatusCode::PARTIAL_CONTENT => {
-            // Strictly verify Content-Range starts at `lease.start_byte` and matches `total_bytes`,
-            // while permitting RFC 9110 §14.2 server-capped shorter ranges (`end_incl < lease.end_excl`).
-            let parsed = resp
-                .headers
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range);
-            match parsed {
-                Some(ContentRange::Range {
-                    start,
-                    end_incl,
-                    total: Some(t),
-                }) if start == lease.start_byte && end_incl < lease.end_excl && t == total_bytes => {
-                    end_incl + 1
-                }
-                _ => {
-                    return LeaseOutcome::FatalError(Fault::new(
-                        "SOURCE_CHANGED",
-                        "Upstream 206 Content-Range mismatch against requested window",
-                        false,
-                    ));
-                }
+            let expected_end = if prefetched {
+                total_bytes
+            } else {
+                lease.end_excl
+            };
+            if let Err(error) = check_range(
+                &resp.headers,
+                lease.start_byte,
+                Some(expected_end),
+                Some(total_bytes),
+            ) {
+                return LeaseOutcome::FatalError(error);
+            }
+            if src.validator.is_none()
+                && (resp.final_url.origin() != src.url.origin()
+                    || resp.final_url.path() != src.url.path())
+            {
+                return LeaseOutcome::FatalError(changed(
+                    "Unvalidated range redirected to a different resource",
+                ));
+            }
+            if let Err(error) = state.lock().unwrap().evidence.observe(&resp.headers) {
+                return LeaseOutcome::FatalError(error);
             }
         }
-        StatusCode::OK => {
-            // Mid-download Range returning 200 OK means If-Range failed (source changed)
-            // or server dropped Range support; abort immediately so versions never mix!
-            return LeaseOutcome::FatalError(Fault::new(
-                "SOURCE_CHANGED",
-                "Upstream returned HTTP 200 for a validated Range request",
-                false,
-            ));
+        StatusCode::OK | StatusCode::RANGE_NOT_SATISFIABLE => {
+            return LeaseOutcome::FatalError(changed("Range request returned 200 or 416"));
         }
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
             return LeaseOutcome::RateLimited {
@@ -1594,7 +1834,14 @@ async fn execute_lease_window(
         }
     };
 
-    let server_capped = server_end_excl < lease.end_excl;
+    let split_stream = prefetched && lease.end_excl < total_bytes;
+    if !prefetched {
+        state.lock().unwrap().split_ready.send_replace(true);
+        src.profile
+            .lock()
+            .unwrap()
+            .success(&proto, rtt, governor.active_count(&src.origin));
+    }
 
     {
         let mut guard = state.lock().expect("state lock");
@@ -1614,9 +1861,9 @@ async fn execute_lease_window(
     let mut current_unit = lease.start_unit;
     let mut unit_buf = Vec::with_capacity(unit_bytes as usize);
     let mut received_total = 0u64;
-    let expected_total = server_end_excl - lease.start_byte;
+    let expected_total = lease.end_excl - lease.start_byte;
 
-    let outcome = loop {
+    let outcome = 'body: loop {
         if *stop_rx.borrow() {
             break LeaseOutcome::Stopped;
         }
@@ -1656,6 +1903,9 @@ async fn execute_lease_window(
                 }
 
                 let remaining_expected = expected_total.saturating_sub(received_total);
+                if chunk.len() as u64 > remaining_expected && !split_stream {
+                    break LeaseOutcome::FatalError(changed("Oversized range body"));
+                }
                 let usable_len = (chunk.len() as u64).min(remaining_expected) as usize;
                 if usable_len == 0 {
                     continue;
@@ -1675,11 +1925,36 @@ async fn execute_lease_window(
                     guard.overview.set_worker_cursor(slot, Some(live_cursor));
                 }
 
+                // A final unit is not eligible for checkpointing until EOF
+                // proves that this 206 did not send any additional bytes.
+                if received_total == expected_total && !split_stream {
+                    loop {
+                        let next = tokio::select! {
+                            _ = stop_rx.changed() => break 'body LeaseOutcome::Stopped,
+                            _ = stall_rx.changed() => break 'body LeaseOutcome::Stalled,
+                            next = resp.body.next_chunk() => next,
+                        };
+                        match next {
+                            Ok(None) => break,
+                            Ok(Some(bytes)) if bytes.is_empty() => continue,
+                            Ok(Some(_)) => {
+                                break 'body LeaseOutcome::FatalError(changed(
+                                    "Oversized range body",
+                                ));
+                            }
+                            Err(err) if err.retryable => {
+                                break 'body LeaseOutcome::RetryableError(err);
+                            }
+                            Err(err) => break 'body LeaseOutcome::FatalError(err),
+                        }
+                    }
+                }
                 unit_buf.extend_from_slice(usable);
 
                 // Flush every completed 64 KiB unit (or final partial unit of the file).
                 loop {
-                    let target_unit_len = unit_len_for(total_bytes, unit_bytes, current_unit) as usize;
+                    let target_unit_len =
+                        unit_len_for(total_bytes, unit_bytes, current_unit) as usize;
                     if target_unit_len == 0 || unit_buf.len() < target_unit_len {
                         break;
                     }
@@ -1687,14 +1962,23 @@ async fn execute_lease_window(
                     let to_write = std::mem::replace(&mut unit_buf, rest);
                     let write_len = to_write.len() as u64;
 
-                    if let Err(err) = sink.write(sink_lease, cursor, to_write).await {
-                        let _ = sink.release(sink_lease).await;
-                        return LeaseOutcome::FatalError(err);
+                    if *stop_rx.borrow() {
+                        break 'body LeaseOutcome::Stopped;
                     }
-                    if let Err(err) = sink.accept(sink_lease, current_unit..(current_unit + 1)).await
+                    if let Err(err) = verify_chunk(&src.chunks, current_unit, &to_write) {
+                        break 'body LeaseOutcome::FatalError(err);
+                    }
+                    if let Err(err) = sink.write(sink_lease, cursor, to_write).await {
+                        break 'body LeaseOutcome::FatalError(err);
+                    }
+                    if *stop_rx.borrow() {
+                        break 'body LeaseOutcome::Stopped;
+                    }
+                    if let Err(err) = sink
+                        .accept(sink_lease, current_unit..(current_unit + 1))
+                        .await
                     {
-                        let _ = sink.release(sink_lease).await;
-                        return LeaseOutcome::FatalError(err);
+                        break 'body LeaseOutcome::FatalError(err);
                     }
 
                     let accept_now = Instant::now();
@@ -1715,27 +1999,12 @@ async fn execute_lease_window(
                     current_unit += 1;
                 }
 
-                if received_total >= expected_total {
-                    break if server_capped {
-                        LeaseOutcome::PartialCompleted
-                    } else {
-                        LeaseOutcome::Completed
-                    };
-                }
+                // Cancel the unneeded suffix of the open-ended first GET only
+                // after its assigned prefix has been committed.
+                if received_total == expected_total { break LeaseOutcome::Completed; }
             }
             Ok(None) => {
-                if received_total == expected_total && unit_buf.is_empty() {
-                    break if server_capped {
-                        LeaseOutcome::PartialCompleted
-                    } else {
-                        LeaseOutcome::Completed
-                    };
-                }
-                break LeaseOutcome::RetryableError(Fault::new(
-                    "UPSTREAM_ERROR",
-                    "Upstream closed Range response before delivering full window",
-                    true,
-                ));
+                break LeaseOutcome::FatalError(changed("Truncated range body"));
             }
             Err(err) => {
                 break if err.retryable {
@@ -1747,6 +2016,9 @@ async fn execute_lease_window(
         }
     };
 
+    if let LeaseOutcome::FatalError(fault) = &outcome {
+        trip(state, control, fault.clone());
+    }
     let _ = sink.release(sink_lease).await;
     outcome
 }
@@ -1830,7 +2102,7 @@ async fn handle_single_flight_refresh(
         let new_origin = OriginKey::from_url(&probe.meta.final_url, &config.proxy_route);
         let mut src_guard = active_source.write().await;
         src_guard.url = probe.meta.final_url;
-        src_guard.headers = sanitize_client_headers(&new_meta.headers);
+        src_guard.headers = probe.headers;
         src_guard.validator = probe.meta.validator;
         src_guard.origin = new_origin;
         src_guard.source_rev = latest_rev;
@@ -1880,6 +2152,9 @@ fn emit_transient_throttle_snapshot(
         let workers = guard.scheduler.worker_telemetry();
         let active_connections = workers.len().min(32) as u8;
         ProgressSnapshot {
+            integrity_state: None,
+            diagnostic_code: None,
+            diagnostic_hint: None,
             id: task_id,
             epoch,
             seq: guard.telemetry_seq,

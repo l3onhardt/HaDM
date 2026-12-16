@@ -169,6 +169,8 @@ pub struct MediaPlan {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_headers: Option<WireHeaders>,
     pub original_url: String,
     pub media_identity: MediaIdentity,
     pub thumbnail_id: Option<String>,

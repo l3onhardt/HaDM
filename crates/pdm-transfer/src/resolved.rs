@@ -181,6 +181,9 @@ impl Progress {
     ) {
         self.seq += 1;
         cx.host.report(ProgressSnapshot {
+            integrity_state: None,
+            diagnostic_code: None,
+            diagnostic_hint: None,
             id: task.id,
             epoch: cx.epoch,
             seq: self.seq,
@@ -420,8 +423,7 @@ async fn staged(
         )
         .await?;
     let target = sink.external_target().await?;
-    let dir = target.with_file_name(format!(".pdm-{}", uuid::Uuid::from_bytes(task.id)));
-    tokio::fs::create_dir_all(&dir).await.map_err(storage)?;
+    let dir = pdm_core::storage::prepare_media_staging(&cx.scratch, task.id).map_err(storage)?;
     let work = async {
         if src.delivery_plan == DeliveryPlan::OrderedFragments {
             ordered(src, paths, &dir, task, cx, transport).await
@@ -529,7 +531,9 @@ async fn attempt(
                 task.id,
                 HttpRequestMeta {
                     headers,
-                    ..Default::default()
+                    ..rt.ctx_registry
+                        .resolve(task.id, cx.epoch, task.credential_ref)
+                        .await?
                 },
             );
             pdm_core::ProtocolEngine::probe(stack.http_engine.as_ref(), &desc, context).await?
@@ -564,11 +568,7 @@ pub(super) async fn execute(
     {
         return result;
     }
-    let req = StartMediaResolutionRequest {
-        url: src.original_url.clone(),
-        headers: None,
-        captured: None,
-    };
+    let req = refresh_request(&src);
     let cancel = CancellationToken::new();
     let plan = tokio::select! {
         exit = stopped(cx.host.as_ref()) => return Ok(exit),
@@ -576,6 +576,18 @@ pub(super) async fn execute(
     };
     let fresh = refreshed(&src, &plan)?;
     attempt(rt, stack, task, &cx, &fresh, &paths, container).await
+}
+
+fn refresh_request(src: &ResolvedSource) -> StartMediaResolutionRequest {
+    StartMediaResolutionRequest {
+        url: src.original_url.clone(),
+        headers: src.original_headers.clone().or_else(|| {
+            let original = Url::parse(&src.original_url).ok()?;
+            let video = Url::parse(&src.video.url).ok()?;
+            (original.origin() == video.origin()).then(|| src.video.headers.clone())
+        }),
+        captured: None,
+    }
 }
 
 fn refreshed(src: &ResolvedSource, plan: &pdm_ipc::MediaPlan) -> Result<ResolvedSource, Fault> {
@@ -636,6 +648,25 @@ mod tests {
             "IDENTITY_MISMATCH"
         );
     }
+    #[test]
+    fn refresh_uses_original_page_credentials_without_copying_cdn_secrets() {
+        let mut src = ResolvedSource {
+            original_url: "https://page.example/watch".into(),
+            original_headers: Some(WireHeaders {
+                cookie: Some("page=one".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        src.video.url = "https://cdn.example/stream".into();
+        src.video.headers.cookie = Some("cdn=two".into());
+        assert_eq!(refresh_request(&src).headers, src.original_headers);
+        src.original_headers = None;
+        assert!(refresh_request(&src).headers.is_none());
+        src.video.url = "https://page.example/stream".into();
+        assert_eq!(refresh_request(&src).headers.unwrap(), src.video.headers);
+    }
+
     #[test]
     fn aggregate_progress() {
         let mut p = Progress::default();

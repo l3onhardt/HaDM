@@ -7,7 +7,12 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
+use pdm_storage::{
+    part_io::{atomic_publish_file_with_retry, ConflictPolicy, DEFAULT_PUBLISH_RETRY_DELAYS_MS},
+    platform::{file_identity, file_identity_from_path, OwnedPath, read_exact_at, write_all_at},
+};
+use sha2::{Digest, Sha256};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,17 +26,24 @@ const BT_META_MAGIC: &[u8; 8] = b"PDMBTM01";
 #[derive(Clone, Debug, Default)]
 pub struct LocalFsStore {
     meta_dir: Option<PathBuf>,
+    receipt: Arc<Mutex<Vec<OwnedPath>>>,
+    staging: Arc<Mutex<Vec<OwnedPath>>>,
 }
 
 impl LocalFsStore {
     pub fn new() -> Self {
-        Self { meta_dir: None }
+        Self::default()
+    }
+
+    pub fn owned_paths(&self, published: bool) -> Vec<OwnedPath> {
+        if published { self.receipt.lock().unwrap().clone() } else { self.staging.lock().unwrap().clone() }
     }
 
     /// Stores `.pdm.bt.meta` resume files under `meta_dir` instead of alongside the first file.
     pub fn with_meta_dir(meta_dir: PathBuf) -> Self {
         Self {
             meta_dir: Some(meta_dir),
+            ..Self::default()
         }
     }
 }
@@ -59,11 +71,23 @@ struct FsSinkState {
 pub struct LocalFsSink {
     layout: Layout,
     meta_path: PathBuf,
+    staged: Vec<OwnedPath>,
+    target: PathBuf,
+    receipt: Arc<Mutex<Vec<OwnedPath>>>,
+    expected_sha256: Option<[u8;32]>,
+    binding: [u8;32],
     state: Mutex<FsSinkState>,
 }
 
 impl Store for LocalFsStore {
     fn open(&self, key: Vec<u8>, layout: Layout) -> Op<'_, Arc<dyn Sink>> {
+        let dir = if layout.files.len() > 1 { layout.files[0].0.parent().map(Path::to_owned) } else { None };
+        let task_id = key.as_slice().try_into().unwrap_or_else(|_| rand::random());
+        self.open_for_task(pdm_core::storage::StoreRequest { resume_policy: None, task_id, execution_epoch: 0,
+            resource_identity: key, directory_root: dir, expected_sha256: None }, layout)
+    }
+
+    fn open_for_task(&self, request: pdm_core::storage::StoreRequest, layout: Layout) -> Op<'_, Arc<dyn Sink>> {
         let meta_dir_override = self.meta_dir.clone();
         Box::pin(async move {
             if layout.files.is_empty() {
@@ -85,96 +109,75 @@ impl Store for LocalFsStore {
             let unit_count = total_bytes.div_ceil(unit_size);
             let bitmap_len = unit_count.div_ceil(8) as usize;
 
-            let short_key = short_hex(&key);
-            let primary_parent = layout.files[0]
-                .0
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let meta_root = meta_dir_override.as_deref().unwrap_or(primary_parent);
-            std::fs::create_dir_all(meta_root).map_err(|e| {
-                Fault::storage_error(format!("failed to create meta dir: {e}"), false)
-            })?;
-            let meta_path = meta_root.join(format!(".pdm.{short_key}.bt.meta"));
-
-            let mut part_paths = Vec::with_capacity(layout.files.len());
-            for (idx, (final_path, _)) in layout.files.iter().enumerate() {
-                if let Some(parent) = final_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        Fault::storage_error(
-                            format!("failed to create dir {}: {e}", parent.display()),
-                            false,
-                        )
-                    })?;
-                }
-                let fname = final_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("file");
-                let parent = final_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let part_path = parent.join(format!("{fname}.{short_key}f{idx}.pdm.part"));
-                part_paths.push(part_path);
+            let multi = request.directory_root.is_some();
+            let target = request.directory_root.unwrap_or_else(|| layout.files[0].0.clone());
+            let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let meta_root = meta_dir_override.as_deref().unwrap_or(parent);
+            std::fs::create_dir_all(parent).map_err(storage_error)?;
+            std::fs::create_dir_all(meta_root).map_err(storage_error)?;
+            let key = hex::encode(request.task_id);
+            let mut digest = Sha256::new();
+            digest.update(request.task_id);
+            digest.update(request.resource_identity);
+            for (path, len) in &layout.files {
+                digest.update(path.as_os_str().as_encoded_bytes());
+                digest.update(len.unwrap_or_default().to_le_bytes());
             }
-
-            let all_parts_exist = part_paths.iter().all(|p| p.exists());
-            let (generation, durable_bits, resumed) = if all_parts_exist
-                && let Some((gen_val, bits)) =
-                    load_bt_meta(&meta_path, total_bytes, unit_size, bitmap_len)
-            {
-                (gen_val, bits, true)
-            } else {
-                (1u64, vec![0u8; bitmap_len], false)
-            };
-
-            let mut slots = Vec::with_capacity(layout.files.len());
-            for ((final_path, maybe_len), part_path) in
-                layout.files.iter().zip(part_paths)
-            {
-                let file = if resumed {
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&part_path)
-                        .map_err(|e| {
-                            Fault::storage_error(
-                                format!("failed to reopen {}: {e}", part_path.display()),
-                                true,
-                            )
-                        })?
-                } else {
-                    let f = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&part_path)
-                        .map_err(|e| {
-                            Fault::storage_error(
-                                format!("failed to create {}: {e}", part_path.display()),
-                                true,
-                            )
-                        })?;
-                    if let Some(len) = maybe_len {
-                        f.set_len(*len).map_err(|e| {
-                            Fault::storage_error(
-                                format!("failed to size {}: {e}", part_path.display()),
-                                true,
-                            )
-                        })?;
+            let layout_key = hex::encode(&digest.clone().finalize()[..8]);
+            let meta_path = meta_root.join(format!(".pdm.{key}.{layout_key}.bt.meta"));
+            let stage = if multi { parent.join(format!(".pdm.{key}.{layout_key}.part")) }
+                else { pdm_storage::path_util::task_staging_paths(&target, &request.task_id).part };
+            let resumed = meta_path.try_exists().map_err(storage_error)?;
+            let mut staged = Vec::new();
+            let mut slots = Vec::new();
+            let mut dirs = std::collections::HashSet::new();
+            for (final_path, maybe_len) in &layout.files {
+                let part_path = if multi {
+                    let relative = final_path.strip_prefix(&target).map_err(|_| Fault::invalid_state("file outside root"))?;
+                    if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                        return Err(Fault::invalid_state("invalid torrent path"));
                     }
-                    f
-                };
-                slots.push(FileSlot {
-                    final_path: final_path.clone(),
-                    part_path,
-                    handle: Some(file),
-                });
+                    let mut dir = stage.clone();
+                    for component in std::iter::once(std::ffi::OsStr::new("")).chain(relative.parent().unwrap().iter()) {
+                        if !component.is_empty() { dir.push(component); }
+                        if !dirs.insert(dir.clone()) { continue; }
+                        if !resumed { std::fs::create_dir(&dir).map_err(storage_error)?; }
+                        let entry = OwnedPath { path: dir.clone(), directory: true,
+                            identity: file_identity_from_path(&dir).map_err(storage_error)? };
+                        entry.verify().map_err(storage_error)?;
+                        digest.update(entry.identity.to_bytes());
+                        staged.push(entry);
+                    }
+                    stage.join(relative)
+                } else { stage.clone() };
+                let file = OpenOptions::new().read(true).write(true).create_new(!resumed)
+                    .open(&part_path).map_err(storage_error)?;
+                if let Some(len) = maybe_len {
+                    if !resumed { file.set_len(*len).map_err(storage_error)?; }
+                    if file.metadata().map_err(storage_error)?.len() != *len {
+                        return Err(Fault::storage_error("BT staging length changed", false));
+                    }
+                }
+                let identity = file_identity(&file).map_err(storage_error)?;
+                digest.update(identity.to_bytes());
+                let entry = OwnedPath {path: part_path.clone(), directory: false, identity};
+                entry.verify().map_err(storage_error)?;
+                staged.push(entry);
+                slots.push(FileSlot { final_path: final_path.clone(), part_path, handle: Some(file) });
             }
-
+            let binding = digest.finalize().into();
+            let (generation, durable_bits) = if resumed {
+                load_bt_meta(&meta_path, total_bytes, unit_size, bitmap_len, &binding)
+                    .ok_or_else(|| Fault::storage_error("BT checkpoint identity mismatch", false))?
+            } else {
+                let bits = vec![0; bitmap_len];
+                save_bt_meta_atomic(&meta_path, 1, total_bytes, unit_size, &bits, &binding).map_err(storage_error)?;
+                (1, bits)
+            };
+            *self.staging.lock().unwrap() = staged.clone();
             let sink = Arc::new(LocalFsSink {
+                receipt: self.receipt.clone(), staged, target, binding,
+                expected_sha256: request.expected_sha256,
                 layout,
                 meta_path,
                 state: Mutex::new(FsSinkState {
@@ -444,6 +447,7 @@ impl Sink for LocalFsSink {
                         st.total_bytes,
                         st.unit_size,
                         &st.accepted_bits,
+                        &self.binding,
                     ) {
                         Err(Fault::storage_error(
                             format!("failed to write bt resume meta: {e}"),
@@ -486,36 +490,7 @@ impl Sink for LocalFsSink {
                         "cannot publish incomplete download (missing accepted units)",
                     ))
                 } else {
-                    // Flush and close all handles before atomic rename.
-                    for slot in &mut st.files {
-                        if let Some(f) = slot.handle.take() {
-                            let _ = f.sync_data();
-                        }
-                    }
-                    let mut pub_err = None;
-                    for slot in &st.files {
-                        if slot.final_path.exists() {
-                            let _ = std::fs::remove_file(&slot.final_path);
-                        }
-                        if let Err(e) = std::fs::rename(&slot.part_path, &slot.final_path) {
-                            pub_err = Some(Fault::storage_error(
-                                format!(
-                                    "failed to publish {} -> {}: {e}",
-                                    slot.part_path.display(),
-                                    slot.final_path.display()
-                                ),
-                                true,
-                            ));
-                            break;
-                        }
-                    }
-                    if let Some(e) = pub_err {
-                        Err(e)
-                    } else {
-                        let _ = std::fs::remove_file(&self.meta_path);
-                        st.published = true;
-                        Ok(())
-                    }
+                    self.publish_files(&mut st)
                 }
             }
         };
@@ -523,12 +498,34 @@ impl Sink for LocalFsSink {
     }
 }
 
-fn short_hex(key: &[u8]) -> String {
-    let take = key.len().min(6);
-    if take == 0 {
-        return "000000".to_string();
+fn storage_error(e: io::Error) -> Fault { Fault::storage_error(e.to_string(), true) }
+
+impl LocalFsSink {
+    fn publish_files(&self, st: &mut FsSinkState) -> Result<(), Fault> {
+        let mut digest = Sha256::new();
+        for slot in &mut st.files {
+            if let Some(file) = slot.handle.take() { file.sync_all().map_err(storage_error)?; }
+            if self.expected_sha256.is_some() {
+                let mut file = File::open(&slot.part_path).map_err(storage_error)?;
+                io::copy(&mut file, &mut digest).map_err(storage_error)?;
+            }
+        }
+        if let Some(expected) = self.expected_sha256 && <[u8;32]>::from(digest.finalize()) != expected {
+            return Err(Fault::new("CHECKSUM_MISMATCH", "BitTorrent SHA-256 mismatch", false));
+        }
+        for entry in &self.staged { entry.verify().map_err(storage_error)?; }
+        // A single same-volume rename commits all selected files or none of them.
+        let source = &self.staged[0].path;
+        let root = atomic_publish_file_with_retry(source, &self.target, ConflictPolicy::Rename, DEFAULT_PUBLISH_RETRY_DELAYS_MS)?;
+        let published_path = |path: &Path| if path == source { root.clone() } else { root.join(path.strip_prefix(source).unwrap()) };
+        let mut receipt = self.staged.clone();
+        for entry in &mut receipt { entry.path = published_path(&entry.path); }
+        for slot in &mut st.files { slot.final_path = published_path(&slot.part_path); }
+        *self.receipt.lock().unwrap() = receipt;
+        st.published = true;
+        let _ = std::fs::remove_file(&self.meta_path);
+        Ok(())
     }
-    hex::encode(&key[..take])
 }
 
 fn all_bits_set(bits: &[u8], unit_count: u64) -> bool {
@@ -548,27 +545,25 @@ fn save_bt_meta_atomic(
     total_bytes: u64,
     unit_size: u64,
     bitmap: &[u8],
+    binding: &[u8;32],
 ) -> std::io::Result<()> {
-    let tmp_path = path.with_extension("meta.tmp");
+    let tmp_path = path.with_extension(format!("meta.{}.tmp", rand::random::<u64>()));
     let mut buf = Vec::with_capacity(36 + bitmap.len());
     buf.extend_from_slice(BT_META_MAGIC);
     buf.extend_from_slice(&generation.to_le_bytes());
     buf.extend_from_slice(&total_bytes.to_le_bytes());
     buf.extend_from_slice(&unit_size.to_le_bytes());
     buf.extend_from_slice(&(bitmap.len() as u32).to_le_bytes());
+    buf.extend_from_slice(binding);
     buf.extend_from_slice(bitmap);
 
     {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp_path)?;
         f.write_all(&buf)?;
         f.sync_all()?;
-    }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
     }
     std::fs::rename(&tmp_path, path)?;
     Ok(())
@@ -579,6 +574,7 @@ fn load_bt_meta(
     expected_total: u64,
     expected_unit_size: u64,
     expected_bitmap_len: usize,
+    binding: &[u8;32],
 ) -> Option<(u64, Vec<u8>)> {
     let raw = std::fs::read(path).ok()?;
     if raw.len() < 36 || &raw[0..8] != BT_META_MAGIC {
@@ -591,77 +587,9 @@ fn load_bt_meta(
     if total_bytes != expected_total
         || unit_size != expected_unit_size
         || bitmap_len != expected_bitmap_len
-        || raw.len() != 36 + bitmap_len
+        || raw.len() != 68 + bitmap_len || raw[36..68] != *binding
     {
         return None;
     }
-    Some((generation, raw[36..].to_vec()))
-}
-
-#[cfg(windows)]
-fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_write(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "seek_write returned 0",
-            ));
-        }
-        buf = &buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.write_at(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "write_at returned 0",
-            ));
-        }
-        buf = &buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_read(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "seek_read returned EOF",
-            ));
-        }
-        buf = &mut buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.read_at(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "read_at returned EOF",
-            ));
-        }
-        buf = &mut buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
+    Some((generation, raw[68..].to_vec()))
 }

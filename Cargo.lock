@@ -1272,7 +1272,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "pdm-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-daemon"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1315,8 +1315,10 @@ dependencies = [
  "pdm-ipc",
  "pdm-resolver",
  "pdm-storage",
+ "pdm-torrent",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "subtle",
  "tokio",
@@ -1333,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-ipc"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1358,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-media"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes",
  "bytes",
@@ -1370,6 +1372,7 @@ dependencies = [
  "pdm-core",
  "pdm-net",
  "quick-xml",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2",
@@ -1383,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-native-host"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "pdm-ipc",
  "serde_json",
@@ -1392,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-net"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1402,6 +1405,7 @@ dependencies = [
  "httpdate",
  "hyper-util",
  "pdm-core",
+ "pdm-storage",
  "percent-encoding",
  "quinn",
  "rand 0.9.5",
@@ -1409,6 +1413,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-native-certs",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -1417,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-resolver"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "hex",
  "pdm-ipc",
@@ -1436,12 +1441,13 @@ dependencies = [
 
 [[package]]
 name = "pdm-storage"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "crc32c",
  "hmac",
  "infer",
+ "libc",
  "mime_guess",
  "pdm-core",
  "rusqlite",
@@ -1450,6 +1456,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tracing",
  "unicode-normalization",
  "uuid",
  "windows-sys 0.59.0",
@@ -1458,11 +1465,12 @@ dependencies = [
 
 [[package]]
 name = "pdm-torrent"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bytes",
  "hex",
  "pdm-core",
+ "pdm-storage",
  "percent-encoding",
  "rand 0.9.5",
  "reqwest",
@@ -1479,11 +1487,12 @@ dependencies = [
 
 [[package]]
 name = "pdm-transfer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
+ "hex",
  "http",
  "pdm-core",
  "pdm-ipc",

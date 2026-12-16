@@ -16,8 +16,16 @@ pub struct MetaState {
 }
 
 /// Complete durable row from the `tasks` table (secrets stay encrypted; use `decrypt_task_secrets`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_path: Option<String>,
     pub id: String,
     pub rev: i64,
     pub generation: i64,

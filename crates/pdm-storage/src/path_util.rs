@@ -172,6 +172,10 @@ pub struct StagingPaths {
     pub meta_bak: PathBuf,
 }
 
+pub fn task_staging_paths(final_path: &Path, id: &pdm_core::TaskId) -> StagingPaths {
+    staging_paths_for(final_path, &uuid::Uuid::from_bytes(*id).simple().to_string())
+}
+
 pub fn staging_paths_for(final_path: &Path, short_id: &str) -> StagingPaths {
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
     let base_name = final_path
@@ -182,7 +186,7 @@ pub fn staging_paths_for(final_path: &Path, short_id: &str) -> StagingPaths {
     let short_clean: String = short_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .take(12)
+        .take(40)
         .collect();
     let short = if short_clean.is_empty() {
         "task"

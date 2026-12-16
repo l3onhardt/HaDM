@@ -11,7 +11,6 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 
 use crate::bencode::{BencodeValue, decode, decode_prefix, encode};
-use crate::dht::parse_ut_pex;
 use crate::error::TorrentError;
 
 /// BEP-3 protocol identifier string.
@@ -263,20 +262,43 @@ pub async fn read_message<R>(reader: &mut R) -> Result<PeerMessage, TorrentError
 where
     R: AsyncRead + Unpin,
 {
-    let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 {
-        return Ok(PeerMessage::KeepAlive);
-    }
-    if len > MAX_WIRE_MESSAGE_LEN {
-        return Err(TorrentError::PeerProtocol(format!(
-            "wire message length {len} exceeds limit {MAX_WIRE_MESSAGE_LEN}"
-        )));
-    }
+    PeerFrameReader::default().next(reader).await
+}
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+/// The cursor, header and payload outlive a cancelled select branch. Never read past a frame.
+#[derive(Default)]
+pub struct PeerFrameReader {
+    header: [u8; 4],
+    payload: Vec<u8>,
+    filled: usize,
+}
+
+impl PeerFrameReader {
+    pub async fn next<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> Result<PeerMessage, TorrentError> {
+        loop {
+            let buf = if self.filled < 4 {
+                &mut self.header[self.filled..]
+            } else {
+                let size = u32::from_be_bytes(self.header) as usize;
+                if size > MAX_WIRE_MESSAGE_LEN {
+                    return Err(TorrentError::PeerProtocol(format!("oversized message: {size}")));
+                }
+                self.payload.resize(size, 0);
+                if self.filled == size + 4 {
+                    self.filled = 0;
+                    return decode_message(&self.payload);
+                }
+                &mut self.payload[self.filled-4..]
+            };
+            let n = reader.read(buf).await?;
+            if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
+            self.filled += n;
+        }
+    }
+}
+
+fn decode_message(payload: &[u8]) -> Result<PeerMessage, TorrentError> {
+    if payload.is_empty() { return Ok(PeerMessage::KeepAlive); }
     let id = payload[0];
     let body = &payload[1..];
 
@@ -611,7 +633,7 @@ pub async fn fetch_metadata_from_peer(
     // Send our BEP-10 extended handshake.
     let ext_hs = PeerMessage::Extended {
         ext_id: 0,
-        payload: encode_extended_handshake(None, true),
+        payload: encode_extended_handshake(None, false),
     };
     timeout(remaining(), write_message(&mut stream, &ext_hs))
         .await
@@ -620,7 +642,7 @@ pub async fn fetch_metadata_from_peer(
     let mut metadata_size: Option<usize> = None;
     let mut pieces_received: Vec<Option<Vec<u8>>> = Vec::new();
     let mut requested = false;
-    let mut discovered_peers = Vec::new();
+    let discovered_peers = Vec::new();
 
     while Instant::now() < deadline {
         let msg = timeout(remaining(), read_message(&mut stream))
@@ -719,14 +741,6 @@ pub async fn fetch_metadata_from_peer(
                     }
                     MetadataMessage::Request { .. } => {}
                 }
-            } else if ext_id == LOCAL_EXT_ID_PEX
-                && let Ok(pex) = parse_ut_pex(&payload)
-            {
-                for p in pex.added {
-                    if !discovered_peers.contains(&p) {
-                        discovered_peers.push(p);
-                    }
-                }
             }
         }
     }
@@ -739,6 +753,39 @@ pub async fn fetch_metadata_from_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fragmented_frames_survive_timer_and_broadcast_cancellation() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let (mut tx, mut rx) = tokio::io::duplex(8192);
+        let mut frames = PeerFrameReader::default();
+        for chunk in [1, 16, 0] {
+            let message = PeerMessage::Piece { index: 42, begin: 0, block: vec![0x55; 48] };
+            let mut raw = Vec::new();
+            write_message(&mut raw, &message).await.unwrap();
+            let mut offset = 0;
+            while offset < raw.len() {
+                let size = if chunk == 0 { rng.random_range(1..=16) } else { chunk };
+                let end = (offset + size).min(raw.len());
+                tx.write_all(&raw[offset..end]).await.unwrap();
+                offset = end;
+                if offset < raw.len() {
+                    tokio::select! {
+                        biased;
+                        msg = frames.next(&mut rx) => panic!("premature frame {msg:?}"),
+                        _ = tokio::time::sleep(Duration::from_millis(1)) => {},
+                        _ = tokio::task::yield_now(), if offset % 2 == 0 => {},
+                    }
+                }
+            }
+            write_message(&mut tx, &PeerMessage::KeepAlive).await.unwrap();
+            write_message(&mut tx, &PeerMessage::Have(7)).await.unwrap();
+            assert_eq!(frames.next(&mut rx).await.unwrap(), message);
+            assert_eq!(frames.next(&mut rx).await.unwrap(), PeerMessage::KeepAlive);
+            assert_eq!(frames.next(&mut rx).await.unwrap(), PeerMessage::Have(7));
+        }
+    }
 
     #[test]
     fn handshake_and_bitfield_roundtrip() {

@@ -2,7 +2,7 @@ import { useI18n } from '../i18n';
 import { videoSite } from '../lib/media';
 import { Thumbnail } from './MediaPreview';
 import { memo, useEffect, useRef, useState } from 'react';
-import type { Row } from '../types/ipc';
+import { needsSourceRefresh, type Row } from '../types/ipc';
 import type { Density } from '../store/usePdmStore';
 import { splitMiddleTruncate } from '../lib/format';
 import { liveLayer } from '../lib/liveLayer';
@@ -119,11 +119,14 @@ export const DownloadRow = memo(function DownloadRow({
   const completed = row.status === 'completed';
   const failed = row.status === 'failed';
   const canPause = ['queued', 'running', 'probing'].includes(row.status);
-  const action = canPause ? t('pause') : row.status === 'canceled' ? t('newDownload') :
-    row.error?.code === 'AUTH_EXPIRED' ? t('refresh') : failed ? t('retry') : t('resume');
+  const transitioning = row.status === 'pausing' || row.status === 'deleting';
+  const action = transitioning ? status(row.status) : canPause ? t('pause') : row.status === 'canceled' ? t('newDownload') :
+    needsSourceRefresh(row) ? t('refresh') : failed ? t('retry') : t('resume');
   const label = row.error?.code === 'RATE_LIMITED' ? t('rateLimited') : status(row.status);
   const failureReason = failed && row.error ? errorText(row.error) : null;
-  const meta = [source, row.quality_label, completed && row.completed_ms && relativeTime(row.completed_ms)].filter(Boolean).join(' · ');
+  const note = row.diagnostic_hint?.trim() || (row.diagnostic_code ? errorText({ code: row.diagnostic_code }) :
+    row.integrity_state && row.integrity_state !== 'unverified' ? t(row.integrity_state) : null);
+  const meta = [source, row.quality_label, !failureReason && note, completed && row.completed_ms && relativeTime(row.completed_ms)].filter(Boolean).join(' · ');
   const glyph = <div className="file-glyph" data-category={row.category}>
     <CategoryGlyph category={row.category} kind={row.kind} size={compact ? 19 : 23} />
   </div>;
@@ -138,7 +141,7 @@ export const DownloadRow = memo(function DownloadRow({
     onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
     onKeyDown={e => {
       if (e.target !== e.currentTarget) return;
-      if (e.key === ' ') { e.preventDefault(); onTogglePause(row); }
+      if (e.key === ' ' && !transitioning) { e.preventDefault(); onTogglePause(row); }
       if (e.key === 'Enter') onInspect(row.id);
     }}>
     {row.thumbnail_id ? <div className="cover"><Thumbnail id={row.thumbnail_id} fallback={glyph} /></div> : glyph}
@@ -149,7 +152,7 @@ export const DownloadRow = memo(function DownloadRow({
       </div>
       <canvas ref={canvasRef} aria-hidden="true" className="my-1 block w-full" style={{ height: slotHeight }} />
       <div className="flex items-center gap-2 text-meta text-fg-secondary">
-        <span className={`min-w-0 flex-1 truncate ${failureReason ? 'text-danger-text' : ''}`} title={failureReason ? `${meta} · ${failureReason}` : meta}>
+        <span className={`min-w-0 flex-1 truncate ${failureReason ? 'text-danger-text' : ''}`} title={row.diagnostic_hint || (failureReason ? `${meta} · ${failureReason}` : meta)}>
           {failureReason ? `${meta ? `${meta} · ` : ''}${failureReason}` : meta}
         </span>
         <span ref={bytesRef} className="shrink-0" /><span ref={pctRef} className="min-w-9 text-right font-semibold" />
@@ -162,8 +165,8 @@ export const DownloadRow = memo(function DownloadRow({
     </div>
     <div className="row-actions" onClick={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}>
       {completed && <button className="icon-btn" title={t('openFile')} aria-label={t('openFile')} onClick={() => onOpen(row.id)}><CheckCircleIcon size={17} /></button>}
-      {(canPause || failed || row.status === 'paused' || row.status === 'canceled') && <button className="icon-btn" title={action} aria-label={action} onClick={() => onTogglePause(row)}>
-        {canPause ? <PauseIcon size={16} /> : failed ? <RefreshIcon size={16} /> : <PlayIcon size={16} />}
+      {(transitioning || canPause || failed || row.status === 'paused' || row.status === 'canceled') && <button disabled={transitioning} className="icon-btn" title={action} aria-label={action} onClick={() => onTogglePause(row)}>
+        {canPause || transitioning ? <PauseIcon size={16} /> : failed ? <RefreshIcon size={16} /> : <PlayIcon size={16} />}
       </button>}
       <button className="icon-btn" title={t('reveal')} aria-label={t('reveal')} onClick={() => onReveal(row.id)}><FolderIcon size={17} /></button>
       <button className="icon-btn" title={t('inspect')} aria-label={t('inspect')} onClick={() => onInspect(row.id)}><InfoIcon size={17} /></button>

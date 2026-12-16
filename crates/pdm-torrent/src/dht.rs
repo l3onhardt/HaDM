@@ -40,8 +40,8 @@ impl Default for DhtConfig {
                 .map(|s| (*s).to_string())
                 .collect(),
             query_timeout: Duration::from_millis(1200),
-            max_rounds: 2,
-            max_nodes_per_round: 16,
+            max_rounds: 8,
+            max_nodes_per_round: 32,
         }
     }
 }
@@ -149,38 +149,41 @@ pub async fn dht_get_peers(
     is_private: bool,
     config: &DhtConfig,
 ) -> Result<Vec<SocketAddr>, TorrentError> {
-    if is_private || config.bootstrap_nodes.is_empty() {
-        return Ok(Vec::new());
-    }
+    discover(info_hash, is_private, config, None, |_| {}).await
+}
 
+pub(crate) async fn discover(
+    info_hash: [u8;20], is_private: bool, config: &DhtConfig,
+    scratch: Option<&std::path::Path>, mut emit: impl FnMut(Vec<SocketAddr>),
+) -> Result<Vec<SocketAddr>, TorrentError> {
+    if is_private { return Ok(Vec::new()); }
     let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
     let mut node_id = [0u8; 20];
     rand::rng().fill(&mut node_id);
-
+    let cache = scratch.map(|p| p.join("dht-v4.nodes"));
     let mut frontier: Vec<SocketAddr> = Vec::new();
-    for host in &config.bootstrap_nodes {
-        if let Ok(addr) = host.parse::<SocketAddr>() {
-            if addr.is_ipv4() {
-                frontier.push(addr);
-            }
-        } else if let Ok(Ok(addrs)) = timeout(Duration::from_millis(800), lookup_host(host)).await {
-            for addr in addrs.filter(SocketAddr::is_ipv4).take(2) {
-                if !frontier.contains(&addr) {
-                    frontier.push(addr);
-                }
-            }
-        }
+    if let Some(path) = &cache && let Ok(raw) = tokio::fs::read_to_string(path).await {
+        frontier.extend(raw.lines().take(128).filter_map(|s| s.parse::<SocketAddr>().ok()).filter(SocketAddr::is_ipv4));
     }
-
-    if frontier.is_empty() {
-        return Ok(Vec::new());
+    let mut routers = tokio::task::JoinSet::new();
+    for host in config.bootstrap_nodes.clone() {
+        routers.spawn(async move {
+            match timeout(Duration::from_millis(800), lookup_host(host)).await {
+                Ok(Ok(addrs)) => addrs.filter(SocketAddr::is_ipv4).take(2).collect::<Vec<_>>(),
+                _ => vec![],
+            }
+        });
     }
-
+    let mut live = HashSet::new();
     let mut queried: HashSet<SocketAddr> = HashSet::new();
     let mut discovered_peers: HashSet<SocketAddr> = HashSet::new();
     let mut buf = vec![0u8; 4096];
 
     for round in 0..config.max_rounds {
+        while frontier.is_empty() && let Some(result) = routers.join_next().await {
+            if let Ok(addrs) = result { frontier.extend(addrs); }
+        }
+        while let Some(Ok(addrs)) = routers.try_join_next() { frontier.extend(addrs); }
         let batch: Vec<SocketAddr> = frontier
             .iter()
             .copied()
@@ -199,14 +202,20 @@ pub async fn dht_get_peers(
 
         let mut next_nodes: Vec<DhtNode> = Vec::new();
         let deadline = Instant::now() + config.query_timeout;
-        while Instant::now() < deadline {
+        let mut pending: HashSet<_> = batch.iter().copied().collect();
+        while !pending.is_empty() && Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match timeout(remaining, socket.recv_from(&mut buf)).await {
-                Ok(Ok((n, _from))) => {
-                    if let Ok(reply) = parse_krpc_get_peers_response(&buf[..n]) {
-                        for p in reply.peers {
-                            discovered_peers.insert(p);
-                        }
+                Ok(Ok((n, from))) => {
+                    if !pending.contains(&from) { continue; }
+                    if let Ok(packet) = decode(&buf[..n])
+                        && packet.dict_get(b"t").and_then(BencodeValue::as_bytes) == Some(&tx_id[..])
+                        && packet.dict_get(b"r").is_some()
+                        && let Ok(reply) = parse_krpc_get_peers_response(&buf[..n]) {
+                        pending.remove(&from);
+                        live.insert(from);
+                        let fresh: Vec<_> = reply.peers.into_iter().filter(|p| discovered_peers.insert(*p)).collect();
+                        if !fresh.is_empty() { emit(fresh); }
                         next_nodes.extend(reply.nodes);
                     }
                 }
@@ -214,8 +223,13 @@ pub async fn dht_get_peers(
             }
         }
 
-        if !discovered_peers.is_empty() {
-            break;
+        if let Some(path) = &cache && !live.is_empty() {
+            let nodes = live.iter().take(128).map(ToString::to_string).collect::<Vec<_>>().join("\n");
+            let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+            let _ = tokio::fs::create_dir_all(path.parent().unwrap()).await;
+            if tokio::fs::write(&tmp, nodes).await.is_ok() && tokio::fs::rename(&tmp, path).await.is_err() {
+                let _ = tokio::fs::remove_file(tmp).await;
+            }
         }
 
         // Order next-round candidates by XOR proximity to `info_hash`.
@@ -223,6 +237,7 @@ pub async fn dht_get_peers(
         frontier = next_nodes
             .into_iter()
             .map(|n| n.addr)
+            .chain(frontier.into_iter())
             .filter(|a| !queried.contains(a))
             .take(config.max_nodes_per_round)
             .collect();

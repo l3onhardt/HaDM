@@ -1,3 +1,4 @@
+import { needsSourceRefresh } from '../types/ipc';
 import { useI18n } from '../i18n';
 import { useEffect, useRef, useState } from 'react';
 import type { Row, SecretPayload, SpeedPoint, TaskDetail } from '../types/ipc';
@@ -14,7 +15,16 @@ import {
   LockIcon,
 } from '../lib/icons';
 
+const integrityTints = {
+  hash_verified: 'bg-success-tint text-success-text',
+  validator_matched: 'bg-accent-tint text-accent-text',
+  sample_matched: 'bg-warning-tint text-warning-text',
+  unverified: 'bg-neutral-tint text-fg-secondary',
+};
+
 interface InspectorDrawerProps {
+  torrentBusy?: boolean;
+  onToggleTorrentSequential?: (taskId: string, sequential: boolean) => void;
   detail: TaskDetail | null;
   open: boolean;
   onClose: () => void;
@@ -140,6 +150,8 @@ export function InspectorDrawer({
   onRetry,
   onDelete,
   onToggleTorrentFile,
+  onToggleTorrentSequential,
+  torrentBusy,
 }: InspectorDrawerProps) {
   const { t, errorText } = useI18n();
   const [highlightSlot, setHighlightSlot] = useState<number | null>(null);
@@ -188,6 +200,13 @@ export function InspectorDrawer({
   if (!open || !detail || !task) return null;
 
   const history = detail.history;
+  const refresh = needsSourceRefresh(task);
+  const diagnostic = task.diagnostic_code?.trim() || task.error?.code;
+  const hint = task.diagnostic_hint?.trim();
+  const showDiagnostic = (task.status === 'failed' && task.error) || task.diagnostic_code?.trim() || hint ||
+    (task.status === 'running' && task.error?.code === 'RATE_LIMITED');
+  const message = diagnostic ? errorText({ code: diagnostic }) : '';
+  const bt = detail.torrent;
   const peakBps = Math.max(0, ...history.map((p) => p.speed_Bps));
   const avgBps =
     history.length > 0 ? history.reduce((a, p) => a + p.speed_Bps, 0) / history.length : 0;
@@ -249,10 +268,13 @@ export function InspectorDrawer({
             >
               {task.filename}
             </h2>
-            <div className="mt-1.5 flex items-center gap-2">
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
               <span className={`inline-flex h-5 items-center rounded-full px-2 font-small text-badge capitalize ${statusPill.cls}`}>
                 {statusPill.label}
               </span>
+              {task.integrity_state && <span className={'rounded-full px-2 py-0.5 text-badge ' + integrityTints[task.integrity_state]}>
+                {t(task.integrity_state)}
+              </span>}
               <span className="metric text-meta text-fg-secondary">
                 {formatBytes(task.total_bytes)} · <span className="capitalize">{t(task.category)}</span>
               </span>
@@ -318,29 +340,23 @@ export function InspectorDrawer({
 
       {/* Scrollable Inspector Sections */}
       <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto p-4 pb-8 [overflow-wrap:anywhere]">
-        {/* Error Diagnostics Callout when task failed */}
-        {task.status === 'failed' && task.error && (
-          <section className="mb-4 rounded-lg border border-danger-tint bg-danger-tint p-3">
+        {showDiagnostic && (
+          <section aria-label={t('xray')} className={'mb-4 space-y-1.5 rounded-lg p-3 text-meta ' +
+            (task.status === 'failed' ? 'bg-danger-tint text-danger-text' : 'bg-warning-tint text-warning-text')}>
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-mono-sm font-semibold text-danger-text">
-                {task.error.code}
-                {task.error.details.upstream_status
-                  ? ` (HTTP ${task.error.details.upstream_status})`
-                  : ''}
-              </span>
-              {onRetry && (
-                <button
-                  type="button"
-                  onClick={() => onRetry(task)}
-                  className="elev-control h-6 shrink-0 rounded-md border border-border bg-control px-2.5 text-caption font-semibold text-fg hover:bg-fill-hover"
-                >
-                  {task.error.code === 'AUTH_EXPIRED' ? t('refresh') : t('retry')}
+              <h3 className="font-semibold">{t('xray')}</h3>
+              {onRetry && (refresh || (task.status === 'failed' && task.error?.retryable)) && (
+                <button type="button" onClick={() => onRetry(task)}
+                  className="elev-control h-7 shrink-0 rounded-md border border-border bg-control px-2.5 text-meta font-semibold text-fg hover:bg-fill-hover">
+                  {t(refresh ? 'refresh' : 'retry')}
                 </button>
               )}
             </div>
-            <p data-selectable className="mt-1.5 break-words text-meta text-danger-text">
-              {errorText(task.error)}
-            </p>
+            {diagnostic && <p data-selectable className="font-mono text-mono-sm">{diagnostic}
+              {task.error?.details?.upstream_status ? ' (HTTP ' + task.error.details.upstream_status + ')' : ''}
+            </p>}
+            {message && <p data-selectable>{message}</p>}
+            {hint && hint !== message && <p data-selectable className="text-fg">{hint}</p>}
           </section>
         )}
 
@@ -371,8 +387,8 @@ export function InspectorDrawer({
               {task.kind === 'bittorrent' ? t('pieces') : t('segments')}
             </h3>
             <span className="metric font-small text-caption text-fg-secondary">
-              {task.kind === 'bittorrent' && detail.torrent
-                ? t('peers', { s: detail.torrent.seeds_connected, p: detail.torrent.peers_connected })
+              {task.kind === 'bittorrent' && bt
+                ? t('peers', { s: bt.seeds_connected, p: bt.peers_connected })
                 : t('workers', { count: detail.workers.length })}
             </span>
           </div>
@@ -389,31 +405,62 @@ export function InspectorDrawer({
           </div>
 
           {/* BitTorrent Swarm Metrics & Selectable Multi-File Checklist */}
-          {detail.torrent && (
+          {bt && (
             <div className="mt-3 space-y-3">
+              <div className="space-y-2 rounded-lg border border-separator p-2.5 text-meta">
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span>{t('trackers')} <strong className="metric">{bt.trackers_ok ?? 0}/{bt.trackers_total ?? 0}</strong></span>
+                  <span className="rounded-full bg-torrent-tint px-2 py-0.5 text-badge text-torrent-text">
+                    {t(bt.is_private ? 'privateDht' : bt.dht_active ? 'dhtRunning' : 'dhtIdle')}
+                  </span>
+                </div>
+                <p className="metric text-fg-secondary">{t('peerFunnel', {
+                  found: bt.discovered_peers ?? 0, handshakes: bt.handshaked_peers ?? 0, active: bt.active_downloading_peers ?? 0,
+                })}</p>
+                <div className="flex items-center gap-2">
+                  <span>{t('availability')}</span>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-neutral-tint">
+                    <div className="h-full rounded-full bg-torrent" style={{ width: (bt.known_availability_pct ?? 0) + '%' }} />
+                  </div>
+                  <strong className="metric">{bt.known_availability_pct ?? 0}%</strong>
+                </div>
+                {task.status === 'running' && (bt.active_downloading_peers === 0 || bt.known_availability_pct === 0) &&
+                  <p className="rounded-md bg-warning-tint p-2 text-warning-text">
+                    {t(bt.known_availability_pct === 0 ? 'waitingPieces' : 'waitingPeers')}
+                  </p>}
+              </div>
+              <div className="fields">
+                <label className="flex items-center justify-between gap-2 font-medium">
+                  {t('sequential')}
+                  <input type="checkbox" role="switch" checked={bt.sequential ?? false}
+                    disabled={torrentBusy || !bt.files.length || !onToggleTorrentSequential}
+                    onChange={e => onToggleTorrentSequential?.(task.id, e.target.checked)} />
+                </label>
+                <p className="mt-1 text-meta text-fg-secondary">{t('firstPieces')}</p>
+              </div>
               <div className="grid grid-cols-2 gap-2 rounded-lg border border-separator bg-grouped p-2.5">
                 <div>
                   <div className="font-small text-caption text-fg-secondary">{t('swarm')}</div>
                   <div className="metric text-body font-medium text-torrent-text">
-                    {detail.torrent.seeds_connected} · {detail.torrent.peers_connected}
+                    {bt.seeds_connected} · {bt.peers_connected}
                   </div>
                 </div>
                 <div>
                   <div className="font-small text-caption text-fg-secondary">{t('upload')}</div>
                   <div className="metric text-body font-medium text-fg">
-                    ↑ {formatSpeed(detail.torrent.upload_speed_Bps)}
+                    ↑ {formatSpeed(bt.upload_speed_Bps)}
                   </div>
                 </div>
                 <div>
                   <div className="font-small text-caption text-fg-secondary">{t('uploaded')}</div>
                   <div className="metric text-body text-fg">
-                    {formatBytes(detail.torrent.uploaded_bytes)}
+                    {formatBytes(bt.uploaded_bytes)}
                   </div>
                 </div>
                 <div>
                   <div className="font-small text-caption text-fg-secondary">{t('ratio')}</div>
                   <div className="metric text-body font-medium text-fg">
-                    {detail.torrent.share_ratio.toFixed(2)}×
+                    {bt.share_ratio.toFixed(2)}×
                   </div>
                 </div>
               </div>
@@ -422,29 +469,30 @@ export function InspectorDrawer({
                 <span className="font-small text-caption text-fg-secondary">{t('hash')}</span>
                 <span
                   data-selectable
-                  title={detail.torrent.info_hash}
+                  title={bt.info_hash}
                   className="truncate font-mono text-mono-sm text-fg-secondary"
                 >
-                  {detail.torrent.info_hash}
+                  {bt.info_hash}
                 </span>
               </div>
 
-              {detail.torrent.files.length > 0 && (
+              {bt.files.length > 0 && (
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
                     <span className="font-small text-section text-fg-secondary">{t('files')}</span>
                     <span className="metric font-small text-caption text-fg-secondary">
-                      {detail.torrent.files.filter((f) => f.selected).length}/{detail.torrent.files.length} {t('selected')}
+                      {bt.files.filter((f) => f.selected).length}/{bt.files.length} {t('selected')}
                     </span>
                   </div>
                   <div className="max-h-[180px] overflow-y-auto rounded-lg border border-separator bg-grouped divide-y divide-separator scroll-quiet">
-                    {detail.torrent.files.map((file) => (
+                    {bt.files.map((file) => (
                       <label
                         key={file.index}
                         className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 hover:bg-row-hover"
                       >
                         <input
                           type="checkbox"
+                          disabled={torrentBusy}
                           checked={file.selected}
                           onChange={(e) => onToggleTorrentFile?.(task.id, file.index, e.target.checked)}
                           className="h-3.5 w-3.5 shrink-0 accent-torrent"

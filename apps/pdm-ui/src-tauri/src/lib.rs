@@ -75,15 +75,31 @@ async fn daemon_reveal_sensitive(id: String, fields: Vec<String>) -> Result<Valu
 }
 
 #[tauri::command]
-async fn daemon_probe(url: String, torrent_base64: Option<String>) -> Result<Value, String> {
+async fn daemon_probe(
+    url: String,
+    torrent_base64: Option<String>,
+    headers: Option<Value>,
+) -> Result<Value, String> {
     let source = if let Some(b64) = torrent_base64 {
         serde_json::json!({ "type": "torrent", "url": url, "torrent_base64": b64 })
     } else if url.starts_with("magnet:?") {
         serde_json::json!({ "type": "magnet", "uri": url })
-    } else if url.to_ascii_lowercase().ends_with(".torrent") {
+    } else if url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .ends_with(".torrent")
+    {
         serde_json::json!({ "type": "torrent", "url": url })
     } else {
-        serde_json::json!({ "type": "http", "url": url })
+        let mut source = serde_json::json!({ "type": "http", "url": url });
+        if let Some(Value::Object(h)) = headers
+            && !h.is_empty()
+        {
+            source["headers"] = Value::Object(h);
+        }
+        source
     };
     let body = serde_json::json!({ "source": source, "mode": "auto" });
     pipe_client::request_json("POST", "/api/v1/probe", Some(&body), false, None).await
@@ -104,8 +120,12 @@ async fn daemon_update_torrent_files(
     id: String,
     rev: u64,
     selected: Vec<bool>,
+    sequential: Option<bool>,
 ) -> Result<Value, String> {
-    let body = serde_json::json!({ "selected": selected });
+    let mut body = serde_json::json!({ "selected": selected });
+    if let Some(value) = sequential {
+        body["sequential"] = Value::Bool(value);
+    }
     pipe_client::request_json(
         "PATCH",
         &format!("/api/v1/tasks/{id}/files"),
@@ -148,8 +168,15 @@ async fn daemon_refresh_source(
     rev: u64,
     url: String,
     audio_url: Option<String>,
+    confirm_sample_resume: Option<bool>,
 ) -> Result<Value, String> {
-    let body = serde_json::json!({"source":{"type":"http", "url":url}, "audio_url":audio_url, "refetch_manifest":true, "resume":true});
+    let body = serde_json::json!({
+        "source": {"type": "http", "url": url},
+        "audio_url": audio_url,
+        "refetch_manifest": true,
+        "resume": true,
+        "confirm_sample_resume": confirm_sample_resume.unwrap_or(false),
+    });
     pipe_client::request_json(
         "POST",
         &format!("/api/v1/tasks/{id}/refresh-source"),

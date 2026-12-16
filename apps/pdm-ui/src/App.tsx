@@ -1,5 +1,5 @@
-import { getI18n, LocaleContext, useI18n } from './i18n';
-import { linkKind } from './lib/media';
+import { knownErrorCode, getI18n, LocaleContext, useI18n } from './i18n';
+import { extractLinks } from './lib/media';
 import { FirstRunGuide } from './components/FirstRunGuide';
 import { SetupDialog } from './components/SetupDialog';
 import { FeedbackDialog } from './components/FeedbackDialog';
@@ -29,8 +29,8 @@ export function App() {
   }, [locale, t]);
   const paste = useCallback(async () => {
     try {
-      const value = (await navigator.clipboard.readText()).trim();
-      if (linkKind(value)) store.openNewDownload(value);
+      const links = extractLinks(await navigator.clipboard.readText());
+      if (links.length) store.openNewDownload(links.map(link => link.url).join('\n'));
       else store.showToast(t('invalidLink'), 'error');
     } catch { store.showToast(t('clipFail'), 'error'); }
   }, [t, store.openNewDownload, store.showToast]);
@@ -114,6 +114,7 @@ export function App() {
 
   // Optional URL preview query params for deterministic visual verification (?nav=settings|torrents, ?inspect=1, ?new=1|magnet)
   const previewAppliedRef = useRef(false);
+  const previewSheetOpened = useRef(false);
   useEffect(() => {
     const navParam = urlParams.get('nav');
     if (
@@ -126,9 +127,11 @@ export function App() {
     if (urlParams.get('inspect') === '1' && store.filteredSortedIds.length > 0 && !store.inspectorOpen) {
       store.openInspector(store.filteredSortedIds[0]);
     }
-    if (urlParams.get('new') === '1' && !store.newSheetOpen) {
+    if (previewSheetOpened.current || store.newSheetOpen) return;
+    previewSheetOpened.current = true;
+    if (urlParams.get('new') === '1') {
       store.openNewDownload('https://cdn.example.net/streams/4k-master.m3u8');
-    } else if (urlParams.get('new') === 'magnet' && !store.newSheetOpen) {
+    } else if (urlParams.get('new') === 'magnet') {
       store.openNewDownload(
         'magnet:?xt=urn:btih:a88fda5954e89178c372716a6a78b8180ed4dad3&dn=Ubuntu-24.04.2-Desktop-AMD64.iso&tr=https%3A%2F%2Ftorrent.ubuntu.com%2Fannounce',
       );
@@ -293,7 +296,8 @@ export function App() {
                 open={store.inspectorOpen} onClose={() => store.setInspectorOpen(false)} onOpenFile={open} onRevealFile={reveal}
                 onCopyUrl={copyUrl} onRetry={store.togglePauseRow}
                 onDelete={(row, deleteFile) => store.requestDelete([row], deleteFile)}
-                onToggleTorrentFile={store.toggleTorrentFile} />}
+                onToggleTorrentFile={store.toggleTorrentFile} torrentBusy={store.torrentBusy}
+                onToggleTorrentSequential={store.toggleTorrentSequential} />}
             </div>
             <footer className="hairline-t flex h-8 shrink-0 items-center gap-4 px-4 text-meta text-fg-secondary">
               <span>{t('activeCount', { count: store.stats?.active ?? 0 })}</span>
@@ -319,43 +323,61 @@ export function App() {
   </LocaleContext.Provider>;
 }
 
-function RefreshSourceDialog({ filename, paired, onRefresh, onClose }: {
+export function RefreshSourceDialog({ filename, paired, onRefresh, onClose }: {
   filename: string;
   paired: boolean;
-  onRefresh: (url: string, audioUrl?: string) => Promise<void>;
+  onRefresh: (url: string, audioUrl?: string, confirmSample?: boolean) => Promise<void>;
   onClose: () => void;
 }) {
   const { t, errorText } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
+  const [needsSample, setNeedsSample] = useState(false);
+  const [confirmSample, setConfirmSample] = useState(false);
+  function resetConfirmation() {
+    setNeedsSample(false);
+    setConfirmSample(false);
+    setFailure('');
+  }
   useEffect(() => { ref.current?.showModal(); }, []);
   const inputClass = 'mt-1 h-9 w-full rounded-md border border-border bg-control px-3 text-body text-fg';
   return (
     <dialog ref={ref} onCancel={onClose} className="glass elev-dialog m-auto w-[460px] rounded-2xl p-5 text-fg" aria-label={t('refresh')}>
       <form className="space-y-4" onSubmit={async (event) => {
         event.preventDefault();
-        if (busy) return;
+        if (busy || (needsSample && !confirmSample)) return;
         const form = new FormData(event.currentTarget);
         setBusy(true);
         try {
-          await onRefresh(String(form.get('url')), paired ? String(form.get('audio')) : undefined);
+          await onRefresh(String(form.get('url')), paired ? String(form.get('audio')) : undefined, confirmSample);
         } catch (error) {
-          setFailure(errorText(error));
+          const needsConfirmation = knownErrorCode(error) === 'SOURCE_IDENTITY_UNVERIFIED';
+          setNeedsSample(needsConfirmation);
+          setConfirmSample(false);
+          setFailure(needsConfirmation ? '' : errorText(error));
           setBusy(false);
         }
       }}>
         <h2 className="text-title3 break-all">{t('refreshFor', { file: filename })}</h2>
         <label className="block">{t(paired ? 'videoUrl' : 'sourceUrl')}
-          <input className={inputClass} autoFocus required type="url" pattern="https?://.+" name="url" autoComplete="off" />
+          <input className={inputClass} disabled={busy} onChange={resetConfirmation} autoFocus required type="url" pattern="https?://.+" name="url" autoComplete="off" />
         </label>
         {paired && <label className="block">{t('audioUrl')}
-          <input className={inputClass} required type="url" pattern="https?://.+" name="audio" autoComplete="off" />
+          <input className={inputClass} disabled={busy} onChange={resetConfirmation} required type="url" pattern="https?://.+" name="audio" autoComplete="off" />
         </label>}
+        {needsSample && <div role="alert" className="space-y-2 rounded-lg bg-warning-tint p-3 text-warning-text">
+          <p>{t('identityUnverified')} {t('sampleWarning')}</p>
+          <label className="flex items-start gap-2 font-medium">
+            <input type="checkbox" name="confirmSample" required disabled={busy} checked={confirmSample}
+              onChange={e => setConfirmSample(e.target.checked)} className="mt-1 accent-accent" />
+            {t('confirmSample')}
+          </label>
+        </div>}
         {failure && <p role="alert" className="text-danger-text">{failure}</p>}
         <div className="flex justify-end gap-4">
           <button type="button" disabled={busy} onClick={onClose}>{t('cancel')}</button>
-          <button type="submit" disabled={busy} className="rounded-lg bg-accent-fill px-4 py-2 text-white">{t('refreshResume')}</button>
+          <button type="submit" disabled={busy || (needsSample && !confirmSample)} className="rounded-lg bg-accent-fill px-4 py-2 text-white">{t('refreshResume')}</button>
         </div>
       </form>
     </dialog>

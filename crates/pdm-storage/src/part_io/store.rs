@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::path_util::{StagingPaths, collision_candidate, staging_paths_for};
 use crate::platform::{
-    AtomicRenameOutcome, FileIdentity, configure_sparse_and_eof, file_identity, file_logical_len,
+    AtomicRenameOutcome, OwnedPath, FileIdentity, configure_sparse_and_eof, file_identity, file_logical_len,
     is_file_sparse, probe_volume_capabilities, read_exact_at, try_atomic_rename_no_replace,
     write_mark_of_the_web,
 };
@@ -86,7 +86,9 @@ pub struct OpenTaskOptions {
 
 /// Zero-merge file storage factory implementing `pdm_core::Store`.
 pub struct PartStore {
-    publication: Arc<Mutex<Option<PathBuf>>>,
+    execution: Option<(TaskId, u64, Option<[u8; 32]>)>,
+    staging: Arc<Mutex<Vec<OwnedPath>>>,
+    publication: Arc<Mutex<Vec<OwnedPath>>>,
     config: PartStoreConfig,
     writer_pool: Arc<DiskWriterPool>,
     space_budget: SpaceBudget,
@@ -106,11 +108,24 @@ impl PartStore {
             writer_pool: self.writer_pool.clone(),
             space_budget: self.space_budget.clone(),
             publication: Default::default(),
+            execution: None,
+            staging: Default::default(),
         }
     }
 
     pub fn published_path(&self) -> Option<PathBuf> {
-        self.publication.lock().unwrap().clone()
+        self.publication.lock().unwrap().first().map(|p| p.path.clone())
+    }
+
+    pub fn bind(&self, id: TaskId, epoch: u64, sha: Option<[u8;32]>) -> Self {
+        let mut store = self.for_execution();
+        store.execution = Some((id, epoch, sha));
+        store
+    }
+
+    pub fn owned_paths(&self, published: bool) -> Vec<OwnedPath> {
+        if published { self.publication.lock().unwrap().clone() }
+        else { self.staging.lock().unwrap().clone() }
     }
 
     pub fn new(config: PartStoreConfig) -> Self {
@@ -118,6 +133,8 @@ impl PartStore {
         let space_budget = SpaceBudget::new(config.space_safety_margin_bytes);
         Self {
             publication: Default::default(),
+            execution: None,
+            staging: Default::default(),
             config,
             writer_pool,
             space_budget,
@@ -139,6 +156,14 @@ impl PartStore {
 
     /// Opens or recovers a `PartSink` with full task options (usable directly by `pdm-transfer`).
     pub fn open_task(&self, opts: OpenTaskOptions) -> Result<Arc<PartSink>, Fault> {
+        self.open_with_policy(opts, None)
+    }
+
+    fn open_with_policy(
+        &self,
+        opts: OpenTaskOptions,
+        policy: Option<pdm_core::storage::ResumePolicy>,
+    ) -> Result<Arc<PartSink>, Fault> {
         if opts.layout.files.is_empty() {
             return Err(Fault::invalid_state("Layout.files must not be empty"));
         }
@@ -180,12 +205,33 @@ impl PartStore {
             ));
         }
 
-        let short_id = hex_short_id(&opts.task_id);
+        let short_id = uuid::Uuid::from_bytes(opts.task_id).simple().to_string();
         let identity_hmac = self.compute_identity_hmac(&opts.identity_key);
         let primary_staging = staging_paths_for(primary_final, &short_id);
 
+        // Older HTTP sessions keyed both the filename and header by the validator hash.
+        // Validate the entire previous checkpoint before adopting it into the task namespace.
+        if !primary_staging.part.try_exists().unwrap_or(true) && opts.layout.files.len() == 1 {
+            let legacy_id: TaskId = blake3::hash(&opts.identity_key).as_bytes()[..16].try_into().unwrap();
+            for id in [opts.task_id, legacy_id] {
+                let old = staging_paths_for(primary_final, &hex_short_id(&id));
+                if let RecoveryOutcome::Resumed { mut header, bitmap, .. } = try_recover_existing(
+                    &old, &id, &identity_hmac, total_known_size, unit_size,
+                ) {
+                    header.task_id = opts.task_id;
+                    header.execution_epoch = opts.execution_epoch;
+                    write_meta_atomic(&primary_staging.meta_tmp, &primary_staging.meta,
+                        &primary_staging.meta_bak, &header, &bitmap, &[])
+                        .map_err(|e| Fault::storage_error(e.to_string(), true))?;
+                    atomic_publish_file_with_retry(&old.part, &primary_staging.part,
+                        ConflictPolicy::Fail, &self.config.publish_retry_delays_ms)?;
+                    break;
+                }
+            }
+        }
+
         // Attempt crash-safe recovery from `.pdm.meta` (with `.pdm.meta.bak` fallback).
-        let recovered = try_recover_existing(
+        let mut recovered = try_recover_existing(
             &primary_staging,
             &opts.task_id,
             &identity_hmac,
@@ -193,6 +239,45 @@ impl PartStore {
             unit_size,
         );
 
+        if let Some(policy) = &policy
+            && matches!(recovered, RecoveryOutcome::Reset { .. })
+            && primary_staging.part.try_exists().unwrap_or(true)
+        {
+            // Preserve the previous checkpoint until a new one is committed.
+            // A confirmed move can reopen only a weak, same-size part owned
+            // by this task. The engine checks its samples before any write.
+            let mut alternate = policy
+                .legacy_identity
+                .as_deref()
+                .map(|key| self.compute_identity_hmac(key));
+            if policy.confirm_sample_resume
+                && !policy.strong
+                && total_known_size.is_some()
+                && let Ok(Some(previous)) =
+                    load_meta_with_fallback(&primary_staging.meta, &primary_staging.meta_bak)
+                && !previous
+                    .decoded
+                    .header
+                    .flags
+                    .contains(MetaFlags::STRONG_VALIDATOR)
+                && previous
+                    .decoded
+                    .header
+                    .flags
+                    .contains(MetaFlags::KNOWN_LENGTH)
+            {
+                alternate = Some(previous.decoded.header.identity_hmac);
+            }
+            if let Some(binding) = alternate {
+                recovered = try_recover_existing(
+                    &primary_staging,
+                    &opts.task_id,
+                    &binding,
+                    total_known_size,
+                    unit_size,
+                );
+            }
+        }
         let (
             generation,
             execution_epoch,
@@ -210,9 +295,7 @@ impl PartStore {
                 from_backup,
             } => {
                 let eof_obs = header.flags.contains(MetaFlags::EOF_OBSERVED);
-                let next_epoch = opts
-                    .execution_epoch
-                    .max(header.execution_epoch.saturating_add(1));
+                let next_epoch = opts.execution_epoch;
                 (
                     header.generation,
                     next_epoch,
@@ -226,11 +309,18 @@ impl PartStore {
                 )
             }
             RecoveryOutcome::Reset { prev_generation } => {
+                if policy.is_some() && primary_staging.part.try_exists().unwrap_or(true) {
+                    return Err(Fault::new(
+                        "SOURCE_CHANGED",
+                        "HTTP checkpoint identity or file changed. Original part preserved.",
+                        false,
+                    ));
+                }
                 let initial_units = total_known_size.map_or(0, |s| s.div_ceil(unit_size));
                 let bitmap = vec![0u8; bitmap_len_for_units(initial_units)];
                 (
                     prev_generation.saturating_add(1),
-                    opts.execution_epoch.max(1),
+                    opts.execution_epoch,
                     0,
                     bitmap,
                     0,
@@ -291,12 +381,13 @@ impl PartStore {
                 f
             } else {
                 if staging.part.exists() {
-                    let _ = std::fs::remove_file(&staging.part);
-                }
-                if idx == 0 {
-                    let _ = std::fs::remove_file(&staging.meta);
-                    let _ = std::fs::remove_file(&staging.meta_bak);
-                    let _ = std::fs::remove_file(&staging.meta_tmp);
+                    let previous = load_meta_with_fallback(&staging.meta, &staging.meta_bak)
+                        .ok().flatten().map(|m| m.decoded.header)
+                        .filter(|h| h.task_id == opts.task_id)
+                        .ok_or_else(|| Fault::storage_error("unowned staging file", false))?;
+                    OwnedPath { path: staging.part.clone(), directory: false,
+                        identity: FileIdentity { volume_id: previous.volume_id, file_id: previous.part_file_id } }
+                        .remove().map_err(|e| Fault::storage_error(e.to_string(), false))?;
                 }
                 let f = OpenOptions::new()
                     .read(true)
@@ -334,16 +425,18 @@ impl PartStore {
             }
 
             let arc_file = Arc::new(file);
-            let writer_key = self.writer_pool.register_file(Arc::clone(&arc_file));
             part_files.push(PartFileSlot {
                 final_path: final_path.clone(),
                 staging,
                 handle: Some(arc_file),
-                writer_key: Some(writer_key),
+                writer_key: None,
                 identity: fid,
             });
         }
 
+        for slot in &mut part_files {
+            slot.writer_key = Some(self.writer_pool.register_file(slot.handle.as_ref().unwrap().clone()));
+        }
         let mut flags = MetaFlags(0);
         if total_known_size.is_some() {
             flags.0 |= MetaFlags::KNOWN_LENGTH;
@@ -376,6 +469,9 @@ impl PartStore {
             .infer_missing_extension
             .unwrap_or(self.config.infer_missing_extension);
 
+        *self.staging.lock().unwrap() = part_files.iter().map(|slot| OwnedPath {
+            path: slot.staging.part.clone(), identity: slot.identity, directory: false,
+        }).collect();
         let sink = PartSink {
             publication: self.publication.clone(),
             task_id: opts.task_id,
@@ -416,24 +512,38 @@ impl PartStore {
 
 impl Store for PartStore {
     fn open(&self, key: Vec<u8>, layout: Layout) -> Op<'_, Arc<dyn Sink>> {
+        // Legacy callers may supply an opaque resource key without an execution context.
+        let (task_id, execution_epoch, expected_sha256) = self.execution.unwrap_or_else(|| {
+            let id = key.as_slice().try_into().unwrap_or_else(|_| *uuid::Uuid::new_v4().as_bytes());
+            (id, 0, None)
+        });
+        self.open_for_task(pdm_core::storage::StoreRequest { resume_policy: None,
+            task_id, execution_epoch, expected_sha256, resource_identity: key, directory_root: None,
+        }, layout)
+    }
+
+    fn open_for_task(&self, request: pdm_core::storage::StoreRequest, layout: Layout) -> Op<'_, Arc<dyn Sink>> {
         Box::pin(async move {
-            let task_id: TaskId = if key.len() == 16 {
-                key.as_slice().try_into().unwrap()
-            } else {
-                let hash = blake3::hash(&key);
-                hash.as_bytes()[..16].try_into().unwrap()
-            };
-            let sink = self.open_task(OpenTaskOptions {
-                task_id,
-                identity_key: key,
-                layout,
-                execution_epoch: 1,
-                strong_validator: true,
-                expected_sha256: None,
-                conflict_policy: None,
-                mark_of_the_web: None,
-                infer_missing_extension: None,
-            })?;
+            let sink = self.open_with_policy(
+                OpenTaskOptions {
+                    task_id: request.task_id,
+                    strong_validator: request.resume_policy.as_ref().is_none_or(|p| p.strong),
+                    identity_key: request.resource_identity,
+                    layout,
+                    execution_epoch: request.execution_epoch,
+                    expected_sha256: request
+                        .expected_sha256
+                        .or_else(|| self.execution.and_then(|e| e.2)),
+                    conflict_policy: None,
+                    mark_of_the_web: None,
+                    infer_missing_extension: None,
+                },
+                request.resume_policy,
+            )?;
+            // A crash before the first data checkpoint must still leave a verifiable part.
+            if sink.state.lock().unwrap().checkpoint_seq == 0 {
+                sink.checkpoint(None).await?;
+            }
             Ok(sink as Arc<dyn Sink>)
         })
     }
@@ -469,7 +579,7 @@ struct SinkState {
 
 /// Active per-task zero-merge storage sink implementing `pdm_core::Sink`.
 pub struct PartSink {
-    publication: Arc<Mutex<Option<PathBuf>>>,
+    publication: Arc<Mutex<Vec<OwnedPath>>>,
     task_id: TaskId,
     identity_hmac: [u8; 32],
     layout: Layout,
@@ -792,6 +902,16 @@ impl PartSink {
 struct MappedSlice {
     target: Option<(usize, u64)>,
     buf_range: Range<usize>,
+}
+
+impl Drop for PartSink {
+    fn drop(&mut self) {
+        if let Ok(st) = self.state.get_mut() {
+            for slot in &mut st.files {
+                if let Some(key) = slot.writer_key.take() { self.writer_pool.discard(key); }
+            }
+        }
+    }
 }
 
 impl Sink for PartSink {
@@ -1144,7 +1264,7 @@ impl Sink for PartSink {
             self.close_all_handles().await?;
 
             // Step 7: Same-volume non-overwriting atomic rename with Windows Defender retry backoff.
-            let rename_pairs: Vec<(PathBuf, PathBuf)> = {
+            let rename_pairs: Vec<(PathBuf, PathBuf, FileIdentity)> = {
                 let st = self.state.lock().unwrap();
                 st.files
                     .iter()
@@ -1155,13 +1275,16 @@ impl Sink for PartSink {
                         } else {
                             slot.final_path.clone()
                         };
-                        (slot.staging.part.clone(), dst)
+                        (slot.staging.part.clone(), dst, slot.identity)
                     })
                     .collect()
             };
 
             let mut resolved_paths = Vec::with_capacity(rename_pairs.len());
-            for (part_path, target_path) in rename_pairs {
+            let mut receipt = Vec::new();
+            for (part_path, target_path, identity) in rename_pairs {
+                let mut entry = OwnedPath {path: part_path.clone(), identity, directory: false};
+                entry.verify().map_err(|e| Fault::storage_error(e.to_string(), false))?;
                 let final_path = atomic_publish_file_with_retry(
                     &part_path,
                     &target_path,
@@ -1171,6 +1294,9 @@ impl Sink for PartSink {
                 if self.mark_of_the_web {
                     write_mark_of_the_web(&final_path);
                 }
+                entry.path = final_path.clone();
+                entry.verify().map_err(|e| Fault::storage_error(e.to_string(), false))?;
+                receipt.push(entry);
                 resolved_paths.push(final_path);
             }
 
@@ -1190,7 +1316,7 @@ impl Sink for PartSink {
             {
                 let mut st = self.state.lock().unwrap();
                 st.published = true;
-                *self.publication.lock().unwrap() = resolved_paths.first().cloned();
+                *self.publication.lock().unwrap() = receipt;
                 st.published_paths = resolved_paths;
             }
             Ok(())
@@ -1230,7 +1356,11 @@ pub fn atomic_publish_file_with_retry(
                                 false,
                             ));
                         }
-                        candidate = collision_candidate(target_path, collision_index);
+                        candidate = if part_path.is_dir() {
+                            let mut name = target_path.file_name().unwrap_or_default().to_owned();
+                            name.push(format!(" ({collision_index})"));
+                            target_path.with_file_name(name)
+                        } else { collision_candidate(target_path, collision_index) };
                         break;
                     }
                 },

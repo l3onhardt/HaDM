@@ -71,6 +71,55 @@ pub struct AnnounceResponse {
     pub warning: Option<String>,
 }
 
+type TrackerResult = (String, Result<AnnounceResponse, TorrentError>);
+
+pub struct TrackerBatch {
+    client: TrackerClient,
+    req: AnnounceRequest,
+    pending: std::vec::IntoIter<String>,
+    tasks: tokio::task::JoinSet<TrackerResult>,
+}
+
+impl TrackerBatch {
+    fn fill(&mut self) {
+        while self.tasks.len() < 16 {
+            let Some(url) = self.pending.next() else { break; };
+            let client = self.client.clone();
+            let req = self.req.clone();
+            self.tasks.spawn(async move {
+                let result = client.announce(&url, &req).await;
+                (url, result)
+            });
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<TrackerResult> {
+        while let Some(joined) = self.tasks.join_next().await {
+            self.fill();
+            if let Ok(result) = joined { return Some(result); }
+        }
+        None
+    }
+}
+
+// Snapshot of ngosang/trackerslist trackers_best.txt. Never append to private metainfo.
+pub const PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker.qu.ax:6969/announce",
+    "udp://tracker-udp.gbitt.info:80/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker2.dler.org:80/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.t-rb.org:6969/announce",
+    "https://tracker.aburaya.live:443/announce",
+    "https://track3r.site:443/announce",
+    "https://t1.hloli.org:443/announce",
+];
+
 /// Reusable BEP-3 HTTP/HTTPS + BEP-15 UDP tracker client.
 #[derive(Clone, Debug)]
 pub struct TrackerClient {
@@ -126,29 +175,13 @@ impl TrackerClient {
         }
     }
 
-    /// Announces to multiple tracker URLs concurrently and returns each result.
-    pub async fn announce_all(
-        &self,
-        trackers: &[String],
-        req: &AnnounceRequest,
-    ) -> Vec<(String, Result<AnnounceResponse, TorrentError>)> {
-        let mut join_set = tokio::task::JoinSet::new();
-        for url in trackers.iter().take(16) {
-            let client = self.clone();
-            let u = url.clone();
-            let r = req.clone();
-            join_set.spawn(async move {
-                let res = client.announce(&u, &r).await;
-                (u, res)
-            });
-        }
-        let mut results = Vec::new();
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok(item) = joined {
-                results.push(item);
-            }
-        }
-        results
+    /// Dropping the stream aborts outstanding queries, including during pause and metadata resolution.
+    pub fn announce_all(&self, trackers: &[String], req: &AnnounceRequest) -> TrackerBatch {
+        let mut batch = TrackerBatch {
+            client: self.clone(), req: req.clone(), pending: trackers.to_vec().into_iter(), tasks: Default::default(),
+        };
+        batch.fill();
+        batch
     }
 
     /// BEP-3 HTTP/HTTPS tracker announce.

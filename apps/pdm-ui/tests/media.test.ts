@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defaultPreferences, linkKind, preferredVariant, ResolutionSession } from '../src/lib/media';
+import { extractLinks, defaultPreferences, linkKind, preferredVariant, ResolutionSession } from '../src/lib/media';
 import type { MediaResolution, MediaVariant } from '../src/types/ipc';
 import { daemonClient } from '../src/lib/daemonClient';
 import { loadThumbnail } from '../src/components/MediaPreview';
@@ -14,6 +14,43 @@ const client = () => ({
 });
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+describe('Omni-Paste extraction', () => {
+  it('scans mixed chat, Markdown and bare video links in source order', () => {
+    expect(extractLinks([
+      'Files: [zip](https://files.test/a.zip), <http://test.org/b.torrent?token=123>.',
+      'MAGNET:?xt=urn:btih:abc&dn=Film! magnet:?dn=Test&xt=urn:btmh:1220deadbeef',
+      '视频：BV1xx411c7mD，m.youtube.com/watch?v=abc&list=1；b23.tv/xyz。',
+      'www.bilibili.com/video/BV1xx411c7mD youtu.be/short',
+      'https://files.test/a.zip https://cdn.test/live.M3U8?t=1 https://cdn.test/d.mpd',
+    ].join('\n'))).toEqual([
+      { url: 'https://files.test/a.zip', kind: 'http' },
+      { url: 'http://test.org/b.torrent?token=123', kind: 'torrent' },
+      { url: 'magnet:?xt=urn:btih:abc&dn=Film', kind: 'magnet' },
+      { url: 'magnet:?dn=Test&xt=urn:btmh:1220deadbeef', kind: 'magnet' },
+      { url: 'https://www.bilibili.com/video/BV1xx411c7mD', kind: 'page' },
+      { url: 'https://m.youtube.com/watch?v=abc&list=1', kind: 'page' },
+      { url: 'https://b23.tv/xyz', kind: 'page' },
+      { url: 'https://youtu.be/short', kind: 'page' },
+      { url: 'https://cdn.test/live.M3U8?t=1', kind: 'manifest' },
+      { url: 'https://cdn.test/d.mpd', kind: 'manifest' },
+    ]);
+  });
+  it('preserves balanced parentheses, query strings, escapes and signed parameters', () => {
+    const urls = ['https://files.test/a_(b_(c))', 'https://test.org/?tag[]=abc&sig=Z%2B+%2F==',
+      'https://test.org/a?x=a,b;c:d&path=(data)', 'https://[::1]'];
+    for (const url of urls) {
+      expect(extractLinks('See "' + url + '"')).toEqual([{ url, kind: 'http' }]);
+      expect(extractLinks('See [download](' + url + ')]}.,;:!?' + "'")).toEqual([{ url, kind: 'http' }]);
+    }
+  });
+  it('ignores malformed links and standalone lookalikes', () => {
+    for (const raw of ['', 'no links', 'ftp://test.org/1', 'https://', 'magnet:?dn=abc',
+      'magnet:?xt=urn:btih:', 'magnet:?xt=urn:sha1:abc', 'BV12345678901', 'evil.youtube.com/xyz']) {
+      expect(extractLinks(raw)).toEqual([]);
+    }
+  });
+});
 
 describe('Resolution session', () => {
   it('cancels a late POST and ignores older revisions and other IDs', async () => {

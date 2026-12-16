@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use sha2::Sha256;
 
 use crate::path_util::{make_search_key, normalize_path_key, normalize_search_query};
-use crate::platform::{FileIdentity, file_identity_from_path};
+use crate::platform::{FileIdentity, OwnedPath};
 
 use super::DbError;
 use super::dpapi::{
@@ -53,6 +53,11 @@ impl DbRepository {
     }
 
     /// Returns the database path.
+    pub fn path_reserved(&self, path: &Path) -> Result<bool, DbError> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE path_key=?1)",
+            [normalize_path_key(path)], |r| r.get(0))?)
+    }
+
     pub fn path(&self) -> &PathBuf {
         &self.path
     }
@@ -217,6 +222,9 @@ impl DbRepository {
             [],
         )?;
 
+        if task.is_media {
+            register_staging(&tx, &task.id, &task.final_path)?;
+        }
         if let Some(rec) = receipt {
             Self::write_receipt(&tx, rec)?;
         }
@@ -313,8 +321,13 @@ impl DbRepository {
         list_values.push(rusqlite::types::Value::Integer(i64::from(limit)));
         list_values.push(rusqlite::types::Value::Integer(query.offset as i64));
 
+        let ordering = if matches!(query.sort, TaskSort::Priority) && query.descending {
+            "priority DESC, queue_pos ASC, created_ms ASC, id ASC".to_string()
+        } else {
+            format!("{sort_col} {dir}, id {dir}")
+        };
         let select_sql = format!(
-            "SELECT {TASK_SELECT_COLS} FROM tasks{where_sql} ORDER BY {sort_col} {dir}, id {dir} LIMIT ? OFFSET ?"
+            "SELECT {TASK_SELECT_COLS} FROM tasks{where_sql} ORDER BY {ordering} LIMIT ? OFFSET ?"
         );
         let mut stmt = self.conn.prepare(&select_sql)?;
         let rows = stmt.query_map(params_from_iter(list_values.iter()), map_task_row)?;
@@ -452,6 +465,7 @@ impl DbRepository {
             output_bytes,
             final_file_id,
             None,
+            &[],
             now_ms,
         )
     }
@@ -466,6 +480,7 @@ impl DbRepository {
         output_bytes: Option<u64>,
         final_file_id: Option<&[u8]>,
         published_path: Option<&str>,
+        owned: &[OwnedPath],
         now_ms: i64,
     ) -> Result<TaskRecord, DbError> {
         let tx = self
@@ -481,6 +496,33 @@ impl DbRepository {
             });
         }
 
+        if current.is_media && new_status == TaskStatus::Running && current.staging_path.is_none() {
+            register_staging(&tx, id, &current.final_path)?;
+        }
+        if !owned.is_empty() {
+            let mut insert = tx.prepare("INSERT OR REPLACE INTO task_files(task_id,path,file_id,directory,published) VALUES (?1,?2,?3,?4,?5)")?;
+            for entry in owned {
+                insert.execute(params![
+                    id,
+                    entry.path.to_string_lossy(),
+                    entry.identity.to_bytes(),
+                    entry.directory,
+                    new_status == TaskStatus::Completed
+                ])?;
+            }
+        }
+        if new_status == TaskStatus::Failed {
+            tx.execute(
+                "UPDATE tasks SET diagnostic_code=json_extract(?2,'$.code'),
+                diagnostic_hint=json_extract(?2,'$.message') WHERE id=?1 AND json_valid(?2)",
+                params![id, error_json],
+            )?;
+        } else if new_status == TaskStatus::Queued {
+            tx.execute(
+                "UPDATE tasks SET diagnostic_code=NULL, diagnostic_hint=NULL WHERE id=?1",
+                [id],
+            )?;
+        }
         let scrub_secrets = matches!(new_status, TaskStatus::Completed | TaskStatus::Canceled);
         let completed_ms = if new_status == TaskStatus::Completed {
             Some(now_ms)
@@ -1170,6 +1212,41 @@ impl DbRepository {
         })
     }
 
+    /// A URL or embedded torrent may be queued before its info hash is known. Keep
+    /// selection on the task until the first verified metadata arrives from transfer.
+    pub fn save_pending_selection(&self, id: &str, selected: &[bool], sequential: Option<bool>) -> Result<(), DbError> {
+        let mask = serde_json::json!(pack_bool_mask(selected)).to_string();
+        let changed = self.conn.execute("UPDATE tasks SET source_json=json_set(source_json,
+            '$.selected_files_mask', json(?2), '$.sequential', COALESCE(?3,json_extract(source_json,'$.sequential'),0))
+            WHERE id=?1 AND kind='bittorrent'", params![id, mask, sequential])?;
+        if changed != 1 { return Err(DbError::TaskNotFound(id.into())); }
+        Ok(())
+    }
+
+    pub fn torrent_options(&self, id: &str) -> Result<(Option<Vec<u8>>, bool, bool), DbError> {
+        if let Some(row) = self.get_torrent_metadata(id)? {
+            return Ok((row.selected_files_mask.filter(|m| !m.is_empty()), row.sequential, row.is_private));
+        }
+        let (raw, sequential): (Option<String>, bool) = self.conn.query_row(
+            "SELECT json_extract(source_json,'$.selected_files_mask'), COALESCE(json_extract(source_json,'$.sequential'),0) FROM tasks WHERE id=?1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mask = raw.map(|s| serde_json::from_str(&s)).transpose().map_err(|e| DbError::InvalidState(e.to_string()))?;
+        Ok((mask, sequential, false))
+    }
+
+    pub fn record_torrent_files(&mut self, id: &str, hash: &[u8], files: &str, private: bool) -> Result<(), DbError> {
+        let (mask, sequential, _) = self.torrent_options(id)?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO torrent_metadata(task_id, info_hash, files_json, is_private,selected_files_mask,sequential)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(task_id) DO UPDATE SET
+            files_json = excluded.files_json, is_private = excluded.is_private
+            WHERE torrent_metadata.info_hash=excluded.info_hash",
+            params![id, hash, files, private, mask, sequential])?;
+        tx.execute("UPDATE tasks SET source_json=json_remove(source_json,'$.selected_files_mask','$.sequential') WHERE id=?1",[id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Updates per-file selection (`files_json` + packed `selected_files_mask`) and optional
     /// `sequential` download mode for a BitTorrent task.
     pub fn update_torrent_file_selection(
@@ -1512,6 +1589,20 @@ impl DbRepository {
     // --------------------------------------------------------------------------------------------
     // Host Profiles (`host_profiles`)
     // --------------------------------------------------------------------------------------------
+
+    pub fn record_integrity(
+        &self,
+        id: &str,
+        state: &str,
+        code: Option<&str>,
+        hint: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.conn.execute("UPDATE tasks SET integrity_state=?2, diagnostic_code=?3, diagnostic_hint=?4
+            WHERE id=?1 AND status IN ('running','pausing','verifying','finalizing')
+            AND (integrity_state IS NOT ?2 OR diagnostic_code IS NOT ?3 OR diagnostic_hint IS NOT ?4)",
+            params![id, state, code, hint])?;
+        Ok(())
+    }
 
     pub fn upsert_host_profile(&mut self, profile: &HostProfileRecord) -> Result<(), DbError> {
         self.conn.execute(
@@ -2074,12 +2165,7 @@ impl DbRepository {
         Ok(report)
     }
 
-    /// Replays a `delete` `file_ops` entry safely:
-    /// - Removes staging `.pdm.part` / `.pdm.meta` / `.pdm.meta.bak` / `.pdm.meta.tmp` if present.
-    /// - If `delete_file == true` and `final_path` exists, verifies its OS `FileIdentity`
-    ///   (Volume ID + 128-bit `FILE_ID_INFO`) matches `expected_file_id` before deleting!
-    ///   If mismatched, returns `DbError::FileIdentityChanged` without touching the user's file.
-    /// - Removes the task row and `file_ops` entry atomically on success.
+    /// Replay is idempotent. Only explicit directory entries may be removed, deepest first.
     pub fn replay_delete_file_op(&mut self, pending: &PendingFileOp) -> Result<(), DbError> {
         if pending.op.op != FileOpKind::Delete {
             return Err(DbError::InvalidState(
@@ -2087,54 +2173,51 @@ impl DbRepository {
             ));
         }
 
-        // Remove staging files & hidden media staging directories if present.
-        let part_path = Path::new(&pending.part_path);
-        if part_path.exists() {
-            let _ = std::fs::remove_file(part_path);
-        }
-        if let Some(stem) = pending.part_path.strip_suffix(".pdm.part") {
-            for ext in [".pdm.meta", ".pdm.meta.bak", ".pdm.meta.tmp"] {
-                let p = PathBuf::from(format!("{stem}{ext}"));
-                if p.exists() {
-                    let _ = std::fs::remove_file(p);
+        let id = &pending.op.task_id;
+        let mut entries = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT path,file_id,directory FROM task_files
+                WHERE task_id=?1 AND (published=0 OR ?2) ORDER BY directory, length(path) DESC")?;
+            let mut rows = stmt.query(params![id, pending.op.delete_file])?;
+            while let Some(row) = rows.next()? {
+                let path = PathBuf::from(row.get::<_, String>(0)?);
+                let bytes: Vec<u8> = row.get(1)?;
+                if let Some(identity) = FileIdentity::from_bytes(&bytes) {
+                    entries.push(OwnedPath { path, identity, directory: row.get(2)? });
                 }
             }
         }
-        if !pending.op.task_id.is_empty() {
-            let ext_stage = part_path.with_file_name(format!(".pdm-{}", pending.op.task_id));
-            if ext_stage.is_dir() {
-                let _ = std::fs::remove_dir_all(&ext_stage);
+        let task = self.get_task(id)?;
+        for (path, expected, enabled) in [
+            (&pending.final_path, pending.op.expected_file_id.as_deref(), pending.op.delete_file),
+            (&pending.part_path, task.as_ref().and_then(|t| t.part_file_id.as_deref()), true),
+        ] {
+            let path = Path::new(path);
+            if !enabled || entries.iter().any(|e| e.path == path) || !path.try_exists()? { continue; }
+            if !path.is_file() || expected.is_none() {
+                tracing::warn!(task_id = %id, path = %path.display(), "protected unverified path during delete");
+                continue;
             }
-            let hex_id = pending.op.task_id.replace('-', "");
-            if hex_id.len() == 32 && hex_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                let media_stage = std::env::temp_dir().join(format!("pdm-media-{hex_id}"));
-                if media_stage.is_dir() {
-                    let _ = std::fs::remove_dir_all(&media_stage);
+            let identity = expected.and_then(FileIdentity::from_bytes).ok_or_else(||
+                DbError::FileIdentityChanged(path.display().to_string()))?;
+            entries.push(OwnedPath {path: path.to_owned(), identity, directory: false});
+        }
+        for entry in entries {
+            if let Err(e) = entry.remove() {
+                use std::io::ErrorKind;
+                if e.kind() == ErrorKind::NotFound { continue; }
+                tracing::warn!(task_id = %id, path = %entry.path.display(), error = %e, "protected path during delete");
+                if entry.directory && e.kind() == ErrorKind::DirectoryNotEmpty { continue; }
+                if e.kind() == ErrorKind::InvalidData {
+                    return Err(DbError::FileIdentityChanged(entry.path.display().to_string()));
                 }
+                return Err(e.into());
             }
         }
 
-        // Verify Volume+File ID before deleting a published file.
-        if pending.op.delete_file {
-            let final_path = Path::new(&pending.final_path);
-            if final_path.exists() {
-                if final_path.is_dir() {
-                    std::fs::remove_dir_all(final_path)?;
-                } else {
-                    if let Some(expected_bytes) = &pending.op.expected_file_id {
-                        let expected = FileIdentity::from_bytes(expected_bytes).ok_or_else(|| {
-                            DbError::FileIdentityChanged(pending.final_path.clone())
-                        })?;
-                        let actual = file_identity_from_path(final_path)?;
-                        if actual != expected {
-                            return Err(DbError::FileIdentityChanged(pending.final_path.clone()));
-                        }
-                    }
-                    std::fs::remove_file(final_path)?;
-                }
-            }
+        if let Some(record) = task.filter(|t| t.is_media) {
+            cleanup_media_staging(&record)?;
         }
-
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM file_ops WHERE task_id = ?1", [&pending.op.task_id])?;
         tx.execute("DELETE FROM tasks WHERE id = ?1", [&pending.op.task_id])?;
@@ -2151,6 +2234,68 @@ impl DbRepository {
 // Internal SQL Helpers & Row Mappers
 // ================================================================================================
 
+fn media_dir(final_path: &str, task: pdm_core::TaskId) -> PathBuf {
+    let parent = Path::new(final_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    pdm_core::storage::media_staging_dir(&parent.join(".pdm-staging"), task)
+}
+
+fn register_staging(conn: &Connection, id: &str, final_path: &str) -> Result<(), DbError> {
+    if let Ok(task) = pdm_core::task::task_id_from_str(id) {
+        let path = media_dir(final_path, task);
+        conn.execute(
+            "UPDATE tasks SET staging_path=?2 WHERE id=?1",
+            params![id, path.to_string_lossy()],
+        )?;
+    }
+    Ok(())
+}
+
+fn cleanup_media_staging(record: &TaskRecord) -> Result<(), DbError> {
+    use pdm_core::storage::{owns_media_staging, plain_directory};
+    let Ok(id) = pdm_core::task::task_id_from_str(&record.id) else {
+        return Ok(());
+    };
+    let dir = media_dir(&record.final_path, id);
+    if record.staging_path.as_deref().map(Path::new) == Some(dir.as_path())
+        && owns_media_staging(&dir, id)
+    {
+        std::fs::remove_dir_all(dir)?;
+    }
+    // Legacy caches have no owner marker. Require both the exact task name
+    // and the original downloader layout, and never follow reparse points.
+    let temp = std::env::temp_dir();
+    let name = format!("pdm-media-{}", uuid::Uuid::from_bytes(id).simple());
+    for root in [temp.join("pdm-scratch"), temp] {
+        let legacy = root.join(&name);
+        if !plain_directory(&root).unwrap_or(false) || !plain_directory(&legacy).unwrap_or(false) {
+            continue;
+        }
+        let mut recognized = false;
+        let mut safe = true;
+        for entry in std::fs::read_dir(&legacy)? {
+            let path = entry?.path();
+            let item = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let version = item.len() == 64 && item.bytes().all(|b| b.is_ascii_hexdigit());
+            if !plain_directory(&path)?
+                || !(version || matches!(item, "staged" | "paired" | "tracks" | "init"))
+            {
+                safe = false;
+                break;
+            }
+            recognized |= version || matches!(item, "tracks" | "paired");
+        }
+        if safe && recognized {
+            std::fs::remove_dir_all(legacy)?;
+        }
+    }
+    Ok(())
+}
+
 const TASK_SELECT_COLS: &str = "
     id, rev, generation, kind, is_media, source_json,
     source_dpapi IS NOT NULL, headers_dpapi IS NOT NULL,
@@ -2159,7 +2304,8 @@ const TASK_SELECT_COLS: &str = "
     priority, queue_pos, max_connections, speed_limit_Bps,
     total_bytes, done_bytes, output_bytes, resumable,
     etag, last_modified, identity_hmac, expected_sha256,
-    checkpoint_seq, error_json, created_ms, updated_ms, completed_ms
+    checkpoint_seq, error_json, created_ms, updated_ms, completed_ms,
+    integrity_state, diagnostic_code, diagnostic_hint, staging_path
 ";
 
 fn fetch_task_row(conn: &Connection, id: &str) -> Result<Option<TaskRecord>, DbError> {
@@ -2211,6 +2357,10 @@ fn map_task_row(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
         created_ms: row.get(33)?,
         updated_ms: row.get(34)?,
         completed_ms: row.get(35)?,
+        integrity_state: row.get(36)?,
+        diagnostic_code: row.get(37)?,
+        diagnostic_hint: row.get(38)?,
+        staging_path: row.get(39)?,
     })
 }
 

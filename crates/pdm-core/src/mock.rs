@@ -337,6 +337,9 @@ impl Session for MockSession {
 
                 let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
                 self.cx.host.report(ProgressSnapshot {
+                    integrity_state: None,
+                    diagnostic_code: None,
+                    diagnostic_hint: None,
                     id: self.task.id,
                     epoch: self.cx.epoch,
                     seq,
@@ -380,6 +383,9 @@ impl Session for MockSession {
 
             let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
             self.cx.host.report(ProgressSnapshot {
+                integrity_state: None,
+                diagnostic_code: None,
+                diagnostic_hint: None,
                 id: self.task.id,
                 epoch: self.cx.epoch,
                 seq,

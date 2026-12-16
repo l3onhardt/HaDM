@@ -238,6 +238,7 @@ async fn live_http_multisegment_zero_merge_dpapi_scrub_and_idle_exit() {
     let created = client
         .create_task(
             &CreateTaskRequest {
+                chunk_sha256: vec![],
                 source: WireSource::Http {
                     url,
                     method: Some(WireHttpMethod::Get),
@@ -256,7 +257,7 @@ async fn live_http_multisegment_zero_merge_dpapi_scrub_and_idle_exit() {
                 speed_limit_bps: None,
                 start: Some(true),
                 conflict: None,
-                sha256: None,
+                sha256: Some(expected_sha256.clone()),
             },
             &Uuid::new_v4().hyphenated().to_string(),
         )
@@ -290,6 +291,7 @@ async fn live_http_multisegment_zero_merge_dpapi_scrub_and_idle_exit() {
     let row = completed_row.expect("live HTTP task must complete");
     assert_eq!(row.status, WireTaskStatus::Completed);
     assert_eq!(row.done_bytes, payload_len as u64);
+    assert_eq!(row.integrity_state.as_deref(), Some("hash_verified"));
 
     // 5. Verify exact byte-for-byte SHA-256 on disk & zero leftover .pdm.part/.pdm.meta
     let final_path = dl_dir.join("payload.bin");
@@ -320,6 +322,22 @@ async fn live_http_multisegment_zero_merge_dpapi_scrub_and_idle_exit() {
         }
         other => panic!("expected 410 SECRET_EXPIRED after completion, got {other:?}"),
     }
+
+    let bad: CreateTaskRequest = serde_json::from_value(serde_json::json!({
+        "source":{"type":"http","url":"http://media.fixture.invalid/files/payload.bin"},
+        "filename":"mismatch.bin", "sha256":"00".repeat(32)
+    })).unwrap();
+    let bad = daemon.app.create_task(bad, false).unwrap();
+    let failed = wait_for_task(&daemon, &bad.id).await;
+    assert_eq!(failed.task.status, WireTaskStatus::Failed);
+    assert_eq!(failed.task.error.unwrap().code, "CHECKSUM_MISMATCH");
+    assert!(!dl_dir.join("mismatch.bin").exists());
+    let staging = pdm_storage::path_util::task_staging_paths(&dl_dir.join("mismatch.bin"), Uuid::parse_str(&bad.id).unwrap().as_bytes());
+    assert!(staging.part.is_file());
+    daemon.app.delete_task(&bad.id, failed.task.rev, true).unwrap();
+    assert!(!staging.part.exists());
+    daemon.app.delete_task(&row.id, row.rev, true).unwrap();
+    assert!(!final_path.exists());
 
     // 7. Verify pdm-transfer.exe exits automatically after idle_secs=2 (dropping worker RAM to 0 B)
     let mut exited = false;
@@ -360,6 +378,7 @@ async fn sqlite_wal_persistence_and_dpapi_survive_daemon_restart() {
         let row = client1
             .create_task(
                 &CreateTaskRequest {
+                    chunk_sha256: vec![],
                     source: WireSource::Http {
                         url: "https://cdn.example.com/release.tar.zst?token=persist-me".to_string(),
                         method: Some(WireHttpMethod::Get),
@@ -735,6 +754,7 @@ async fn phase34_browser_status_settings_and_magnet_dedup() {
     // 4. Create paused Magnet task -> persists torrent_metadata + deduplicates by info_hash
     let magnet_uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu-ISO";
     let bt_req = CreateTaskRequest {
+        chunk_sha256: vec![],
         source: WireSource::Magnet {
             uri: magnet_uri.to_string(),
         },
@@ -1131,6 +1151,7 @@ async fn live_failed_task_retry_preserves_dpapi_secrets_and_completes() {
     let created = client
         .create_task(
             &CreateTaskRequest {
+                chunk_sha256: vec![],
                 source: WireSource::Http {
                     url: "http://media.fixture.invalid/flaky.bin".to_string(),
                     method: Some(WireHttpMethod::Get),
@@ -1298,5 +1319,166 @@ fn media_submission_is_atomic_and_preserves_retry_context_and_actual_path() {
     assert_eq!(std::path::Path::new(&detail.final_path), path);
     assert_eq!(detail.task.filename, "movie (1).mkv");
     assert_eq!(detail.output_bytes, Some(9));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn wait_for_task(daemon: &RunningDaemon, id: &str) -> pdm_ipc::TaskDetail {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let detail = daemon.app.get_task_detail(id).unwrap();
+            if matches!(detail.task.status, WireTaskStatus::Failed | WireTaskStatus::Completed) {
+                return detail;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("transfer did not finish")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_bt_mask_sequential_dispatch_publication_and_owned_delete() {
+    use base64::Engine;
+    use pdm_torrent::peer::{PeerMessage, perform_inbound_handshake, read_message, write_message, parse_extended_handshake};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = temp_test_dir("bt-mask");
+    let daemon = RunningDaemon::start(DaemonConfig {
+        runtime_dir: dir.clone(), db_path: Some(dir.join("data/pdm.sqlite3")),
+        default_download_dir: dir.join("out"), pipe_pool_size: 4, enable_tray: false,
+        auto_register_browsers: false, transfer_idle_secs: Some(5),
+    }).await.unwrap();
+    let tracker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/announce", tracker.local_addr().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tracker_job = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = tracker.accept().await {
+            let _ = socket.read(&mut [0;4096]).await;
+            let mut body = b"d8:intervali60e5:peers6:".to_vec();
+            body.extend([127,0,0,1]);
+            body.extend(port.to_be_bytes());
+            body.push(b'e');
+            let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        }
+    });
+    let mut torrent = format!("d8:announce{}:{}4:info", url.len(), url).into_bytes();
+    let mut info = b"d5:filesld6:lengthi3e4:pathl4:skipeed6:lengthi4e4:pathl3:sub4:keepeee4:name6:bundle12:piece lengthi16384e6:pieces20:".to_vec();
+    info.extend(sha1::Sha1::digest(b"abcDATA"));
+    info.extend(b"7:privatei1ee");
+    let hash = sha1::Sha1::digest(&info).into();
+    torrent.extend(info);
+    torrent.push(b'e');
+    let seeder = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        perform_inbound_handshake(&mut socket, hash, [42;20]).await.unwrap();
+        write_message(&mut socket, &PeerMessage::Bitfield(vec![0x80])).await.unwrap();
+        write_message(&mut socket, &PeerMessage::Unchoke).await.unwrap();
+        loop {
+            match read_message(&mut socket).await.unwrap() {
+                PeerMessage::Extended { ext_id: 0, payload } => assert!(parse_extended_handshake(&payload).unwrap().ut_pex.is_none()),
+                PeerMessage::Request { index, begin, length } => {
+                    assert_eq!((index, begin, length), (0,0,7));
+                    write_message(&mut socket, &PeerMessage::Piece {index,begin,block:b"abcDATA".to_vec()}).await.unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+    let task = daemon.app.create_task(CreateTaskRequest {
+        chunk_sha256: vec![],
+        source: WireSource::Torrent {url: String::new(), torrent_base64: Some(base64::engine::general_purpose::STANDARD.encode(torrent))},
+        filename: Some("bundle".into()), directory: None, category: None, is_media: None, priority: None,
+        max_connections: Some(8), speed_limit_bps: None, start: Some(false), conflict: None, sha256: None,
+    }, false).unwrap();
+    daemon.app.update_torrent_files(&task.id, &[false,true], Some(true)).unwrap();
+    let original = dir.join("out/bundle");
+    std::fs::create_dir_all(&original).unwrap();
+    std::fs::write(original.join("user"), b"original").unwrap();
+    daemon.app.transition_task(&task.id, task.rev, "resume").unwrap();
+    let detail = wait_for_task(&daemon, &task.id).await;
+    assert_eq!(detail.task.status, WireTaskStatus::Completed, "{:?}", detail.task.error);
+    seeder.await.unwrap();
+    let stats = detail.torrent.unwrap();
+    assert!(stats.is_private && !stats.dht_active);
+    assert!(stats.sequential);
+    assert_eq!(stats.files.iter().map(|f| f.selected).collect::<Vec<_>>(), [false,true]);
+    let root = dir.join("out/bundle (1)");
+    assert_eq!(std::path::Path::new(&detail.final_path), root);
+    assert_eq!(detail.output_bytes, Some(4));
+    assert!(!root.join("skip").exists());
+    assert_eq!(std::fs::read(root.join("sub/keep")).unwrap(), b"DATA");
+    std::fs::write(root.join("other"), b"foreign").unwrap();
+    daemon.app.delete_task(&task.id, detail.task.rev, true).unwrap();
+    assert!(!root.join("sub").exists());
+    assert_eq!(std::fs::read(root.join("other")).unwrap(), b"foreign");
+    assert_eq!(std::fs::read(original.join("user")).unwrap(), b"original");
+    tracker_job.abort();
+    daemon.shutdown(false).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_pausing_flushes_checkpoint_then_confirmed_cross_origin_resume_samples_it() {
+    let dir = temp_test_dir("weak-refresh");
+    let output = dir.join("downloads");
+    let state = FixtureServerState {
+        payload: Arc::new(vec![0x55; 9 * 1024 * 1024]),
+        hls_playlist: Default::default(), hls_segment: Default::default(),
+    };
+    let router = Router::new().route("/asset.bin", get(|state: State<FixtureServerState>, headers: HeaderMap| async move {
+        let mut response = serve_payload(state, headers).await;
+        response.headers_mut().remove(header::ETAG);
+        response
+    })).with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fixture = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let daemon = RunningDaemon::start(DaemonConfig {
+        runtime_dir: dir.clone(), db_path: Some(dir.join("data/pdm.sqlite3")), default_download_dir: output.clone(),
+        pipe_pool_size: 4, enable_tray: false, auto_register_browsers: false, transfer_idle_secs: Some(3),
+    }).await.unwrap();
+    use_fixture_proxy(&daemon, addr);
+    let app = &daemon.app;
+    let row = app.create_task(serde_json::from_value(serde_json::json!({
+        "source":{"type":"http","url":"http://first.fixture.invalid/asset.bin"},
+        "filename":"asset.bin", "speed_limit_Bps":2097152
+    })).unwrap(), false).unwrap();
+    let wait_for = |status, min_bytes| {
+        let id = row.id.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let task = app.get_task_detail(&id).unwrap().task;
+                    assert_ne!(task.status, WireTaskStatus::Failed, "{:?}", task.error);
+                    if task.status == status && task.done_bytes >= min_bytes { return task; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap()
+        }
+    };
+    let running = wait_for(WireTaskStatus::Running, 65536).await;
+    let pausing = app.transition_task(&row.id, running.rev, "pause").unwrap();
+    assert_eq!(pausing.status, WireTaskStatus::Pausing);
+    let paused = wait_for(WireTaskStatus::Paused, running.done_bytes).await;
+    // Inspect the real transfer's learned profile before the next dispatch.
+    let profile_db = pdm_storage::db::DbRepository::open(&dir.join("data/pdm.sqlite3")).unwrap();
+    let proxy = app.get_settings().value.proxy.unwrap();
+    let key = Sha256::digest(serde_json::to_vec(&proxy).unwrap());
+    let profile = profile_db.get_host_profile("http://first.fixture.invalid", &key).unwrap().unwrap();
+    assert!(profile.safe_connections >= 2 && profile.rtt_ms.is_some());
+    drop(profile_db);
+    assert_eq!(paused.integrity_state.as_deref(), Some("unverified"));
+    let request = |confirmed| serde_json::from_value(serde_json::json!({
+        "source":{"type":"http","url":"http://second.fixture.invalid/asset.bin"},
+        "confirm_sample_resume":confirmed, "resume":true
+    })).unwrap();
+    assert!(app.refresh_source(&row.id, paused.rev, request(false)).is_err());
+    app.refresh_source(&row.id, paused.rev, request(true)).unwrap();
+    let done = wait_for_task(&daemon, &row.id).await;
+    assert_eq!(done.task.status, WireTaskStatus::Completed, "{:?}", done.task.error);
+    assert_eq!(done.task.integrity_state.as_deref(), Some("sample_matched"));
+    assert!(std::fs::read(output.join("asset.bin")).unwrap() == *state.payload);
+    daemon.shutdown(false).await;
+    fixture.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }

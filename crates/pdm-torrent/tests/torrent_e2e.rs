@@ -1098,3 +1098,69 @@ async fn e2e_magnet_multi_chunk_bep9_and_rate_limit() {
     tracker_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn eight_dead_peers_then_ninth_seeder_and_collision_safe_publish() {
+    let dir = temp_test_dir("rotation");
+    let target = dir.join("data.bin");
+    std::fs::write(&target, b"user file").unwrap();
+    let data = deterministic_payload(8, 49152);
+    let (_, meta) = build_single_file_torrent("data.bin", &data, 16384, "http://127.0.0.1:1");
+    let (seeder, job) = start_mock_seeder(MockSeederOpts {
+        peer_id: [42; 20], meta: Arc::new(meta), payload: Arc::new(data.clone()),
+        corrupt_pieces: HashSet::new(), block_delay: Duration::ZERO, served_pieces: Default::default(),
+    }).await;
+    let mut peers = Vec::new();
+    let mut dead = Vec::new();
+    for _ in 0..8 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        peers.push(listener.local_addr().unwrap());
+        dead.push(tokio::spawn(async move { drop(listener.accept().await.unwrap()); }));
+    }
+    peers.push(seeder);
+    let (url, tracker) = start_mock_http_tracker(peers).await;
+    let (raw, _) = build_single_file_torrent("data.bin", &data, 16384, &url);
+    let path = dir.join("data.torrent");
+    std::fs::write(&path, raw).unwrap();
+    let source = TaskSource::Local(path);
+    let (host, _tx, _) = TestHost::new(source.clone(), None);
+    let engine = TorrentEngine::new(TorrentEngineConfig {max_peers_per_torrent: 8, ..test_engine_config()});
+    let task = TaskDescriptor {id: [51;16], source, destination: target.clone(), priority: 0,
+        credential_ref: None, engine_hint: None, selection: vec![], max_connections: Some(1), speed_limit_bps: None};
+    let store = Arc::new(LocalFsStore::new());
+    let prep = engine.probe(&task, Context {epoch: 11, scratch: dir.clone(), host, store: store.clone()}).await.unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(3), prep.session.run(vec![])).await.unwrap().unwrap();
+    assert_eq!(exit, Exit::Completed);
+    for j in dead { j.await.unwrap(); }
+    assert_eq!(std::fs::read(target).unwrap(), b"user file");
+    assert_eq!(std::fs::read(dir.join("data (1).bin")).unwrap(), data);
+    assert_eq!(store.owned_paths(true)[0].path, dir.join("data (1).bin"));
+    let stats = engine.progress_stats(task.id, false).unwrap();
+    assert_eq!(stats.discovered_peers, 9);
+    assert_eq!(stats.handshaked_peers, 1);
+    assert_eq!(stats.known_availability_pct, 100);
+    assert!(stats.files.is_empty());
+    assert_eq!(stats.trackers_ok, 1);
+    job.abort(); tracker.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn tracker_results_stream_past_sixteen_without_waiting_for_udp() {
+    use pdm_torrent::{TrackerClient, TrackerEvent, AnnounceRequest};
+    let stalled = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut trackers = vec![format!("udp://{}/announce", stalled.local_addr().unwrap())];
+    trackers.extend((0..15).map(|i| format!("invalid://tracker-{i}")));
+    let (good, job) = start_mock_http_tracker(vec!["127.0.0.1:9001".parse().unwrap()]).await;
+    trackers.push(good);
+    let req = AnnounceRequest { info_hash: [1;20], peer_id: [2;20], port: 6881, uploaded:0,
+        downloaded: 0, left: 1, event:TrackerEvent::Started, numwant:60 };
+    let mut batch = TrackerClient::default().announce_all(&trackers, &req);
+    let first = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Ok(resp) = batch.next().await.unwrap().1 { break resp; }
+        }
+    }).await.unwrap();
+    assert_eq!(first.peers[0].port(), 9001);
+    job.abort();
+}

@@ -1,7 +1,7 @@
 {
   "name": "pdm-browser-extension",
   "license": "MIT",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "哈DM (哈基米 Download Manager) Chromium MV3 browser extension (media sniffer & crash-safe download interception)",

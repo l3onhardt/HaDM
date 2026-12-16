@@ -27,9 +27,9 @@ use sha1::{Digest, Sha1};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast};
 use tokio::time::{interval, timeout};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
-use crate::dht::{DEFAULT_DHT_BOOTSTRAP_NODES, DhtConfig, dht_get_peers, parse_ut_pex};
+use crate::dht::{DEFAULT_DHT_BOOTSTRAP_NODES, DhtConfig, discover, parse_ut_pex};
 use crate::error::TorrentError;
 use crate::magnet::{MagnetLink, is_magnet_uri, parse_magnet};
 use crate::metainfo::TorrentMeta;
@@ -37,7 +37,7 @@ use crate::peer::{
     BLOCK_SIZE, LOCAL_EXT_ID_METADATA, LOCAL_EXT_ID_PEX, METADATA_PIECE_SIZE, MetadataMessage,
     PeerBitfield, PeerMessage, encode_extended_handshake, encode_metadata_message,
     fetch_metadata_from_peer, generate_peer_id, parse_extended_handshake, parse_metadata_message,
-    perform_inbound_handshake, perform_outbound_handshake, read_message, write_message,
+    perform_inbound_handshake, perform_outbound_handshake, PeerFrameReader, write_message,
 };
 use crate::tracker::{AnnounceRequest, TrackerClient, TrackerEvent};
 
@@ -53,16 +53,21 @@ pub struct TorrentEngineConfig {
     pub metadata_timeout: Duration,
     pub tracker_timeout: Duration,
     pub peer_connect_timeout: Duration,
+    /// Upper bound for the adaptive per-peer request window.
     pub pipeline_depth: usize,
+    pub selected_files_mask: Option<Vec<u8>>,
+    pub private_torrent: bool,
+    pub expected_sha256: Option<[u8;32]>,
     pub allow_seeding_while_active: bool,
     pub dht_bootstrap_nodes: Vec<String>,
+    pub public_trackers: Vec<String>,
 }
 
 impl Default for TorrentEngineConfig {
     fn default() -> Self {
         Self {
             listen_port: 0,
-            max_peers_per_torrent: 50,
+            max_peers_per_torrent: 60,
             enable_dht: true,
             sequential: false,
             resolve_magnet_on_probe: false,
@@ -70,8 +75,12 @@ impl Default for TorrentEngineConfig {
             metadata_timeout: Duration::from_secs(30),
             tracker_timeout: Duration::from_secs(10),
             peer_connect_timeout: Duration::from_secs(5),
-            pipeline_depth: 16,
+            pipeline_depth: 128,
+            selected_files_mask: None,
+            private_torrent: false,
+            expected_sha256: None,
             allow_seeding_while_active: true,
+            public_trackers: crate::tracker::PUBLIC_TRACKERS.iter().map(|s| s.to_string()).collect(),
             dht_bootstrap_nodes: DEFAULT_DHT_BOOTSTRAP_NODES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -94,6 +103,11 @@ pub struct TorrentProbeInfo {
     pub files: Vec<TorrentFileEntry>,
 }
 
+struct LiveStats {
+    stats: TorrentStats,
+    files_changed: bool,
+}
+
 type StatsCallback = Arc<dyn Fn(TaskId, TorrentStats) + Send + Sync>;
 
 /// BitTorrent & Magnet `ProtocolEngine` implementation.
@@ -101,7 +115,7 @@ type StatsCallback = Arc<dyn Fn(TaskId, TorrentStats) + Send + Sync>;
 pub struct TorrentEngine {
     pub config: TorrentEngineConfig,
     tracker: TrackerClient,
-    stats_registry: Arc<Mutex<HashMap<TaskId, TorrentStats>>>,
+    stats_registry: Arc<Mutex<HashMap<TaskId, LiveStats>>>,
     stats_callback: Option<StatsCallback>,
     seq_counter: Arc<AtomicU64>,
 }
@@ -143,11 +157,44 @@ impl TorrentEngine {
 
     /// Returns the most recent `TorrentStats` snapshot recorded for `task_id`.
     pub fn latest_stats(&self, task_id: TaskId) -> Option<TorrentStats> {
-        self.stats_registry.lock().unwrap().get(&task_id).cloned()
+        self.stats_registry
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .map(|live| live.stats.clone())
+    }
+
+    /// Avoid cloning the file tree for periodic progress frames.
+    pub fn progress_stats(&self, id: TaskId, include_files: bool) -> Option<TorrentStats> {
+        if include_files {
+            return self.latest_stats(id);
+        }
+        let mut registry = self.stats_registry.lock().unwrap();
+        let current = &mut registry.get_mut(&id)?.stats;
+        let files = std::mem::take(&mut current.files);
+        let stats = current.clone();
+        current.files = files;
+        Some(stats)
     }
 
     /// Probes a `.torrent` file, `http(s)://...torrent` URL, or `magnet:?` URI into structured
     /// `TorrentProbeInfo` (instant for `.torrent`, optional BEP-9 metadata resolution for magnet).
+    pub fn take_progress_update(&self, id: TaskId) -> Option<TorrentStats> {
+        let mut registry = self.stats_registry.lock().unwrap();
+        let live = registry.get_mut(&id)?;
+        let files = std::mem::take(&mut live.stats.files);
+        let mut health = live.stats.clone();
+        if std::mem::take(&mut live.files_changed) {
+            health.files = files.clone();
+        }
+        live.stats.files = files;
+        Some(health)
+    }
+
+    pub fn forget_progress(&self, id: TaskId) {
+        self.stats_registry.lock().unwrap().remove(&id);
+    }
+
     pub async fn probe_details(&self, source: &TaskSource) -> Result<TorrentProbeInfo, Fault> {
         let parsed = self.load_source(source, None).await?;
         match parsed {
@@ -444,7 +491,7 @@ struct TorrentSession {
     cx: Context,
     config: TorrentEngineConfig,
     tracker: TrackerClient,
-    stats_registry: Arc<Mutex<HashMap<TaskId, TorrentStats>>>,
+    stats_registry: Arc<Mutex<HashMap<TaskId, LiveStats>>>,
     stats_callback: Option<StatsCallback>,
     seq_counter: Arc<AtomicU64>,
     input: SessionInput,
@@ -477,7 +524,7 @@ impl TorrentSession {
         let mut magnet_selected_indices: Option<Vec<u32>> = None;
 
         // Step 1: Ensure we have complete verified `TorrentMeta` (resolving BEP-9 for magnets).
-        let meta: Arc<TorrentMeta> = match &self.input {
+        let mut meta: Arc<TorrentMeta> = match &self.input {
             SessionInput::Meta(m) => Arc::clone(m),
             SessionInput::Magnet(magnet) => {
                 magnet_selected_indices = magnet.selected_indices.clone();
@@ -503,15 +550,19 @@ impl TorrentSession {
                         Intent::Cancel => return Ok(Exit::Cancelled),
                         Intent::Run => {}
                     }
-                    let (resolved, peers) = resolve_magnet_metadata(
+                    let resolution = resolve_magnet_metadata(
                         magnet,
                         peer_id,
                         &self.tracker,
                         &self.config,
                         self.config.metadata_timeout,
-                        Some(&self.cx),
-                    )
-                    .await?;
+                        Some(&self),
+                    ).await;
+                    let (resolved, peers) = match self.cx.host.current().intent {
+                        Intent::Pause => return Ok(Exit::Paused),
+                        Intent::Cancel => return Ok(Exit::Cancelled),
+                        Intent::Run => resolution?,
+                    };
                     // Persist raw_info to scratch so pause->resume skips BEP-9 re-fetch.
                     let _ = tokio::fs::create_dir_all(&self.cx.scratch).await;
                     let _ = tokio::fs::write(&cached_path, &resolved.raw_info).await;
@@ -525,8 +576,26 @@ impl TorrentSession {
             }
         };
 
+        if meta.is_private || self.config.private_torrent {
+            let private = Arc::make_mut(&mut meta);
+            private.is_private = true;
+            private.trackers.retain(|url| !is_public_tracker(url, &self.config));
+        }
+
         // Step 2: Determine selected files & required pieces, open Sink, and resume bitmap.
-        let selected_files = if !effective_selection.is_empty() {
+        let selected_files = if let Some(mask) = &self.config.selected_files_mask {
+            let mut visible = 0;
+            let selected: Vec<_> = meta.files.iter().map(|file| {
+                if file.is_pad { return false; }
+                let bit = visible;
+                visible += 1;
+                mask.get(bit / 8).is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+            }).collect();
+            if !selected.iter().any(|b| *b) {
+                return Err(Fault::invalid_state("no selected torrent files"));
+            }
+            selected
+        } else if !effective_selection.is_empty() {
             meta.resolve_selected_files(&effective_selection)
         } else if let Some(indices) = magnet_selected_indices {
             let tokens: Vec<String> = indices.into_iter().map(|i| format!("file:{i}")).collect();
@@ -538,7 +607,11 @@ impl TorrentSession {
         let selected_total = meta.selected_total_bytes(&selected_files);
 
         let layout = meta.build_layout(&self.task.destination, &selected_files);
-        let sink = self.cx.store.open(self.task.id.to_vec(), layout).await?;
+        let sink = self.cx.store.open_for_task(pdm_core::storage::StoreRequest { resume_policy: None,
+            task_id: self.task.id, execution_epoch: self.cx.epoch,
+            resource_identity: meta.info_hash.to_vec(), expected_sha256: self.config.expected_sha256,
+            directory_root: meta.is_multi_file.then(|| self.task.destination.clone()),
+        }, layout).await?;
         let ledger = sink.resume().await?;
 
         let piece_count = meta.piece_count();
@@ -575,7 +648,8 @@ impl TorrentSession {
             prior_uploaded,
             self.config.sequential,
         ));
-        swarm.add_discovered_peers(&initial_peers);
+        if !meta.is_private { swarm.add_discovered_peers(&initial_peers); }
+        self.stats_registry.lock().unwrap().remove(&self.task.id);
 
         // Emit initial snapshot (shows resumed progress immediately).
         self.emit_progress(&swarm, TaskStatus::Running, 0, 0, selected_total);
@@ -592,7 +666,7 @@ impl TorrentSession {
         let mut actual_listen_port = self.config.listen_port;
         let mut peer_tasks = tokio::task::JoinSet::new();
 
-        if self.config.listen_port > 0
+        if !meta.is_private && self.config.listen_port > 0
             && let Ok(listener) = TcpListener::bind(("0.0.0.0", self.config.listen_port)).await
         {
             if let Ok(local) = listener.local_addr() {
@@ -633,10 +707,13 @@ impl TorrentSession {
         }
 
         // Step 4: Main swarm coordination loop (tracker announces, DHT, peer dialing, progress, pause/cancel).
-        let mut last_announce = Instant::now() - Duration::from_secs(3600);
+        let (discovery_tx, mut discovery_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut announcing = false;
+        let fallback = matches!(self.input, SessionInput::Magnet(_)) && !meta.is_private;
+        let mut last_announce = Instant::now();
         let mut announce_interval = Duration::from_secs(30);
         let mut announced_started = false;
-        let mut last_dht = Instant::now() - Duration::from_secs(3600);
+        let mut last_dht: Option<Instant> = None;
         let mut tick = interval(Duration::from_millis(150));
         let mut last_speed_time = Instant::now();
         let mut last_dl_bytes = swarm.verified_bytes();
@@ -650,7 +727,7 @@ impl TorrentSession {
                 Intent::Pause => {
                     let _ = shutdown_tx.send(SwarmBroadcast::Shutdown);
                     peer_tasks.abort_all();
-                    let _ = sink.checkpoint(None).await?;
+                    swarm.checkpoint(sink.as_ref(), None).await?;
                     self.persist_resume_sidecar(&meta, &swarm);
                     self.best_effort_announce(
                         &meta,
@@ -693,7 +770,7 @@ impl TorrentSession {
             let need_announce = !announced_started
                 || last_announce.elapsed() >= announce_interval
                 || (active_peers == 0 && last_announce.elapsed() >= Duration::from_secs(2));
-            if need_announce && !meta.trackers.is_empty() {
+            if need_announce && !announcing && (!meta.trackers.is_empty() || fallback) {
                 let ev = if !announced_started {
                     TrackerEvent::Started
                 } else {
@@ -712,49 +789,22 @@ impl TorrentSession {
                     event: ev,
                     numwant: self.config.max_peers_per_torrent as u32,
                 };
-                let results = self.tracker.announce_all(&meta.trackers, &req).await;
-                for (url, res) in results {
-                    match res {
-                        Ok(resp) => {
-                            announce_interval =
-                                Duration::from_secs(resp.interval_secs.clamp(10, 300));
-                            swarm.add_discovered_peers(&resp.peers);
-                            debug!(tracker = %url, peers = resp.peers.len(), "tracker announce succeeded");
-                        }
-                        Err(e) => {
-                            debug!(tracker = %url, error = %e, "tracker announce failed");
-                        }
-                    }
-                }
+                announcing = true;
+                let extra = if fallback { self.config.public_trackers.clone() } else { Vec::new() };
+                peer_tasks.spawn(stream_trackers(self.tracker.clone(), meta.trackers.clone(), extra, req, discovery_tx.clone()));
             }
 
-            // Optional BEP-5 DHT bootstrap when public torrent & few peers.
-            if self.config.enable_dht
-                && !meta.is_private
-                && swarm.known_available_peer_count() == 0
-                && last_dht.elapsed() >= Duration::from_secs(15)
-            {
-                last_dht = Instant::now();
-                let dht_cfg = DhtConfig {
-                    bootstrap_nodes: self.config.dht_bootstrap_nodes.clone(),
-                    ..DhtConfig::default()
-                };
-                let hash = meta.info_hash;
-                let swarm_dht = Arc::clone(&swarm);
-                tokio::spawn(async move {
-                    if let Ok(peers) = dht_get_peers(hash, false, &dht_cfg).await {
-                        swarm_dht.add_discovered_peers(&peers);
-                    }
-                });
+            if self.config.enable_dht && !meta.is_private
+                && last_dht.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                && !swarm.inner.lock().unwrap().dht_active {
+                last_dht = Some(Instant::now());
+                swarm.inner.lock().unwrap().dht_active = true;
+                peer_tasks.spawn(stream_dht(meta.info_hash, self.config.dht_bootstrap_nodes.clone(),
+                    Some(self.cx.scratch.clone()), discovery_tx.clone()));
             }
 
             // Dial new candidate peers up to `max_peers_per_torrent`.
-            let max_peers = self
-                .task
-                .max_connections
-                .map(usize::from)
-                .unwrap_or(self.config.max_peers_per_torrent)
-                .max(1);
+            let max_peers = self.config.max_peers_per_torrent.max(1);
             let candidates = swarm.take_peers_to_dial(max_peers);
             for addr in candidates {
                 let s = Arc::clone(&swarm);
@@ -772,10 +822,11 @@ impl TorrentSession {
             while peer_tasks.try_join_next().is_some() {}
 
             // Periodic durable checkpoint.
-            if swarm.take_dirty_pieces() > 0 && last_checkpoint_time.elapsed() >= Duration::from_secs(2)
-            {
-                let _ = sink.checkpoint(None).await;
-                self.persist_resume_sidecar(&meta, &swarm);
+            if last_checkpoint_time.elapsed() >= Duration::from_secs(2) && swarm.inner.lock().unwrap().dirty_pieces > 0 {
+                match swarm.checkpoint(sink.as_ref(), None).await {
+                    Ok(()) => self.persist_resume_sidecar(&meta, &swarm),
+                    Err(e) => warn!(error=%e, "BT checkpoint failed, will retry"),
+                }
                 last_checkpoint_time = Instant::now();
             }
 
@@ -811,6 +862,23 @@ impl TorrentSession {
             }
 
             tokio::select! {
+                Some(update) = discovery_rx.recv() => {
+                    match update {
+                        Discovery::Trackers(total) => {
+                            let mut st = swarm.inner.lock().unwrap();
+                            st.trackers_total = total;
+                            st.trackers_ok = 0;
+                        }
+                        Discovery::Tracker(resp) => {
+                            announce_interval = Duration::from_secs(resp.interval_secs.clamp(10,300));
+                            swarm.inner.lock().unwrap().trackers_ok += 1;
+                            swarm.add_discovered_peers(&resp.peers);
+                        }
+                        Discovery::TrackersDone => { announcing = false; last_announce = Instant::now(); }
+                        Discovery::Dht(peers) => swarm.add_discovered_peers(&peers),
+                        Discovery::DhtDone => swarm.inner.lock().unwrap().dht_active = false,
+                    }
+                }
                 _ = tick.tick() => {}
                 _ = swarm.notified() => {}
             }
@@ -838,7 +906,7 @@ impl TorrentSession {
             }
         }
 
-        let _ = sink.checkpoint(Some(meta.total_length)).await?;
+        swarm.checkpoint(sink.as_ref(), Some(meta.total_length)).await?;
         sink.publish().await?;
 
         // Clean up temporary scratch sidecar files after atomic publication succeeds.
@@ -878,9 +946,36 @@ impl TorrentSession {
         };
         let _ = timeout(
             Duration::from_millis(800),
-            self.tracker.announce_all(&meta.trackers, &req),
+            async {
+                let mut batch = self.tracker.announce_all(&meta.trackers, &req);
+                while let Some((_, result)) = batch.next().await {
+                    if result.is_ok() { break; }
+                }
+            },
         )
         .await;
+    }
+
+    fn emit_metadata_health(&self, stats: &TorrentStats, total_bytes: Option<u64>) {
+        self.stats_registry.lock().unwrap().insert(
+            self.task.id,
+            LiveStats {
+                stats: stats.clone(),
+                files_changed: !stats.files.is_empty(),
+            },
+        );
+        if let Some(cb) = &self.stats_callback {
+            cb(self.task.id, stats.clone());
+        }
+        self.cx.host.report(ProgressSnapshot {
+            integrity_state: None,
+            diagnostic_code: None,
+            diagnostic_hint: None,
+            id: self.task.id, epoch: self.cx.epoch, seq: self.seq_counter.fetch_add(1, Ordering::Relaxed),
+            status: TaskStatus::Running, total_bytes, accepted_bytes: 0, durable_bytes: 0, wire_bytes: 0,
+            useful_bps: 0, eta_ms: None, protocol: Some("bt".into()), active_connections: 0,
+            segment_map_b64: None, workers: Vec::new(), lanes: Vec::new(), transient_error: None,
+        });
     }
 
     fn emit_progress(
@@ -893,11 +988,26 @@ impl TorrentSession {
     ) {
         let (snap_data, stats) =
             swarm.build_telemetry(self.task.id, self.cx.epoch, status, dl_bps, ul_bps, selected_total);
-        self.stats_registry
-            .lock()
-            .unwrap()
-            .insert(self.task.id, stats.clone());
-        if let Some(cb) = &self.stats_callback {
+        let mut registry = self.stats_registry.lock().unwrap();
+        let mut stats = stats;
+        let previous = registry.remove(&self.task.id);
+        let files_changed = previous.as_ref().is_none_or(|live| live.files_changed);
+        stats.files = if let Some(previous) = previous {
+            previous.stats.files
+        } else {
+            let st = swarm.inner.lock().unwrap();
+            st.meta.to_file_entries(&st.selected_files)
+        };
+        let callback = self.stats_callback.as_ref().map(|cb| (cb, stats.clone()));
+        registry.insert(
+            self.task.id,
+            LiveStats {
+                stats,
+                files_changed,
+            },
+        );
+        drop(registry);
+        if let Some((cb, stats)) = callback {
             cb(self.task.id, stats);
         }
         let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
@@ -935,6 +1045,50 @@ fn load_resume_sidecar(path: &Path) -> Option<ResumeSidecar> {
     serde_json::from_slice(&raw).ok()
 }
 
+fn is_public_tracker(url: &str, config: &TorrentEngineConfig) -> bool {
+    let Ok(url) = url::Url::parse(url) else { return false; };
+    config.public_trackers.iter().map(String::as_str).chain(crate::tracker::PUBLIC_TRACKERS.iter().copied())
+        .filter_map(|s| url::Url::parse(s).ok()).any(|known| known.host() == url.host() && known.port_or_known_default() == url.port_or_known_default())
+}
+
+enum Discovery {
+    Trackers(u32),
+    Tracker(crate::tracker::AnnounceResponse),
+    TrackersDone,
+    Dht(Vec<SocketAddr>),
+    DhtDone,
+}
+
+type DiscoveryTx = tokio::sync::mpsc::UnboundedSender<Discovery>;
+
+async fn stream_trackers(client: TrackerClient, trackers: Vec<String>, mut fallback: Vec<String>, req: AnnounceRequest, tx: DiscoveryTx) {
+    fallback.retain(|url| !trackers.contains(url));
+    let mut total = 0;
+    for list in [trackers, fallback] {
+        if list.is_empty() { continue; }
+        total += list.len() as u32;
+        let _ = tx.send(Discovery::Trackers(total));
+        let mut batch = client.announce_all(&list, &req);
+        let mut succeeded = false;
+        while let Some((_, response)) = batch.next().await {
+            if let Ok(resp) = response {
+                succeeded = true;
+                if tx.send(Discovery::Tracker(resp)).is_err() { return; }
+            }
+        }
+        if succeeded { break; }
+    }
+    let _ = tx.send(Discovery::TrackersDone);
+}
+
+async fn stream_dht(hash: [u8;20], routers: Vec<String>, scratch: Option<PathBuf>, tx: DiscoveryTx) {
+    let config = DhtConfig { bootstrap_nodes: routers, ..Default::default() };
+    let _ = discover(hash, false, &config, scratch.as_deref(), |peers| {
+        let _ = tx.send(Discovery::Dht(peers));
+    }).await;
+    let _ = tx.send(Discovery::DhtDone);
+}
+
 /// Discovers peers and resolves BEP-9 `ut_metadata` for a magnet link.
 async fn resolve_magnet_metadata(
     magnet: &MagnetLink,
@@ -942,63 +1096,38 @@ async fn resolve_magnet_metadata(
     tracker: &TrackerClient,
     config: &TorrentEngineConfig,
     total_timeout: Duration,
-    cx: Option<&Context>,
+    session: Option<&TorrentSession>,
 ) -> Result<(TorrentMeta, Vec<SocketAddr>), Fault> {
     let deadline = Instant::now() + total_timeout;
-    let mut candidate_peers: Vec<SocketAddr> = magnet.peer_hints.clone();
-    let mut tried: HashSet<SocketAddr> = HashSet::new();
-
-    // Step 1: Query all magnet trackers immediately.
-    if !magnet.trackers.is_empty() {
-        let req = AnnounceRequest {
-            info_hash: magnet.info_hash,
-            peer_id,
-            port: config.listen_port.max(6881),
-            uploaded: 0,
-            downloaded: 0,
-            left: magnet.exact_length.unwrap_or(1),
-            event: TrackerEvent::Started,
-            numwant: 50,
-        };
-        let results = tracker.announce_all(&magnet.trackers, &req).await;
-        for (_, res) in results {
-            if let Ok(resp) = res {
-                for p in resp.peers {
-                    if !candidate_peers.contains(&p) {
-                        candidate_peers.push(p);
-                    }
-                }
-            }
-        }
+    let mut candidate_peers = if config.private_torrent { vec![] } else { magnet.peer_hints.clone() };
+    let mut tried = HashSet::new();
+    let mut trackers = magnet.trackers.clone();
+    if config.private_torrent { trackers.retain(|url| !is_public_tracker(url, config)); }
+    let req = AnnounceRequest { info_hash: magnet.info_hash, peer_id, port: config.listen_port.max(6881),
+        uploaded: 0, downloaded: 0, left: magnet.exact_length.unwrap_or(1),
+        event: TrackerEvent::Started, numwant: config.max_peers_per_torrent as u32 };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut discovery = tokio::task::JoinSet::new();
+    let mut stats = TorrentStats { info_hash: magnet.info_hash_hex(), sequential: config.sequential, is_private: config.private_torrent, ..Default::default() };
+    let mut last_report = None::<Instant>;
+    // Until the info dictionary is available, prefer the supplied tracker and explicit
+    // peer hints. A known private task never enters the public bootstrap path.
+    let mut public_attempted = config.private_torrent;
+    let mut pending = 0;
+    if !trackers.is_empty() {
+        discovery.spawn(stream_trackers(tracker.clone(), trackers.clone(), vec![], req.clone(), tx.clone()));
+        pending += 1;
     }
-
-    // Step 2: Fallback to BEP-5 DHT if enabled and no peers yet.
-    if candidate_peers.is_empty() && config.enable_dht {
-        let dht_cfg = DhtConfig {
-            bootstrap_nodes: config.dht_bootstrap_nodes.clone(),
-            ..DhtConfig::default()
-        };
-        if let Ok(dht_peers) = dht_get_peers(magnet.info_hash, false, &dht_cfg).await {
-            for p in dht_peers {
-                if !candidate_peers.contains(&p) {
-                    candidate_peers.push(p);
-                }
-            }
-        }
-    }
-
-    if candidate_peers.is_empty() {
-        return Err(TorrentError::Metadata(
-            "no peers discovered from trackers or DHT to fetch magnet metadata".to_string(),
-        )
-        .into());
-    }
-
     // Step 3: Race BEP-9 `ut_metadata` fetches across discovered peers.
     let mut join_set = tokio::task::JoinSet::new();
     while Instant::now() < deadline {
-        if let Some(c) = cx {
-            match c.host.current().intent {
+        if let Some(session) = session {
+            if last_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+                stats.discovered_peers = candidate_peers.len() as u32;
+                session.emit_metadata_health(&stats, magnet.exact_length);
+                last_report = Some(Instant::now());
+            }
+            match session.cx.host.current().intent {
                 Intent::Pause | Intent::Cancel => {
                     join_set.abort_all();
                     return Err(TorrentError::Metadata("metadata fetch interrupted".to_string()).into());
@@ -1007,7 +1136,7 @@ async fn resolve_magnet_metadata(
             }
         }
 
-        while join_set.len() < 8 {
+        while join_set.len() < config.max_peers_per_torrent.clamp(1,8) {
             let next_peer = candidate_peers.iter().copied().find(|p| tried.insert(*p));
             let Some(addr) = next_peer else {
                 break;
@@ -1021,16 +1150,40 @@ async fn resolve_magnet_metadata(
             });
         }
 
-        let Some(res) = join_set.join_next().await else {
-            break;
-        };
-        if let Ok(Ok(fetched)) = res {
-            join_set.abort_all();
-            for p in fetched.discovered_peers {
-                if !candidate_peers.contains(&p) {
-                    candidate_peers.push(p);
-                }
+        if join_set.is_empty() && pending == 0 {
+            if public_attempted { break; }
+            public_attempted = true;
+            if config.enable_dht {
+                let scratch = session.map(|s| s.cx.scratch.clone());
+                discovery.spawn(stream_dht(magnet.info_hash, config.dht_bootstrap_nodes.clone(), scratch, tx.clone()));
+                stats.dht_active = true;
+                pending += 1;
             }
+            let extra: Vec<_> = config.public_trackers.iter().filter(|url| !trackers.contains(url)).cloned().collect();
+            if !extra.is_empty() {
+                discovery.spawn(stream_trackers(tracker.clone(), extra, vec![], req.clone(), tx.clone()));
+                pending += 1;
+            }
+            if pending == 0 { break; }
+        }
+        let result = tokio::select! {
+            result = join_set.join_next(), if !join_set.is_empty() => result,
+            Some(update) = rx.recv(), if pending > 0 => {
+                let peers = match update {
+                    Discovery::Tracker(resp) => { stats.trackers_ok += 1; resp.peers }
+                    Discovery::Trackers(total) => { stats.trackers_total += total; continue; }
+                    Discovery::Dht(peers) => peers,
+                    Discovery::DhtDone => { stats.dht_active = false; pending -= 1; continue; }
+                    Discovery::TrackersDone => { pending -= 1; continue; }
+                };
+                for peer in peers {
+                    if !candidate_peers.contains(&peer) { candidate_peers.push(peer); }
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+        };
+        if let Some(Ok(Ok(fetched))) = result {
             let meta = TorrentMeta::from_raw_info(
                 fetched.raw_info,
                 magnet.info_hash,
@@ -1098,14 +1251,35 @@ struct PeerRuntime {
     bitfield: PeerBitfield,
     peer_choking: bool,
     is_seed: bool,
-    in_flight: HashSet<(u32, u32)>,
+    in_flight: HashMap<(u32, u32), Instant>,
+    last_progress: Instant,
+    sample_start: Instant,
+    sample_bytes: usize,
+    rate: f64,
     current_piece: Option<u32>,
     bytes_downloaded: u64,
     connected_at: Instant,
     banned: bool,
 }
 
+fn adaptive_window(bytes_per_second: f64) -> usize {
+    // Keep roughly half a second of data in flight.
+    ((bytes_per_second * 0.5 / f64::from(BLOCK_SIZE)).ceil() as usize).clamp(16, 128)
+}
+
+struct Retry {
+    failures: u32,
+    next_retry_at: Instant,
+}
+
 struct SwarmInner {
+    retries: HashMap<SocketAddr, Retry>,
+    cursor: usize,
+    durable_bytes: u64,
+    trackers_ok: u32,
+    trackers_total: u32,
+    dht_active: bool,
+    handshakes: HashSet<SocketAddr>,
     meta: Arc<TorrentMeta>,
     selected_files: Vec<bool>,
     required: Vec<bool>,
@@ -1158,6 +1332,8 @@ impl SwarmCoordinator {
         let count = meta.piece_count();
         Self {
             inner: Mutex::new(SwarmInner {
+                retries: HashMap::new(), cursor: 0, durable_bytes: verified_bytes,
+                trackers_ok: 0, trackers_total: 0, dht_active: false, handshakes: HashSet::new(),
                 meta,
                 selected_files,
                 required,
@@ -1216,16 +1392,14 @@ impl SwarmCoordinator {
             return out;
         }
         let budget = max_peers - st.active_addrs.len();
-        let candidates: Vec<SocketAddr> = st
-            .known_addrs
-            .iter()
-            .copied()
-            .filter(|addr| !st.active_addrs.contains(addr) && !st.banned_addrs.contains(addr))
-            .take(budget)
-            .collect();
-        for addr in candidates {
-            st.active_addrs.insert(addr);
-            out.push(addr);
+        let count = st.known_addrs.len();
+        let now = Instant::now();
+        for _ in 0..count {
+            let addr = st.known_addrs[st.cursor];
+            st.cursor = (st.cursor + 1) % count;
+            if st.banned_addrs.contains(&addr) || st.retries.get(&addr).is_some_and(|r| r.next_retry_at > now) { continue; }
+            if st.active_addrs.insert(addr) { out.push(addr); }
+            if out.len() == budget { break; }
         }
         out
     }
@@ -1236,6 +1410,7 @@ impl SwarmCoordinator {
         st.next_conn_id += 1;
         let count = st.meta.piece_count();
         st.active_addrs.insert(addr);
+        st.handshakes.insert(addr);
         st.peers.insert(
             id,
             PeerRuntime {
@@ -1243,7 +1418,8 @@ impl SwarmCoordinator {
                 bitfield: PeerBitfield::new_empty(count),
                 peer_choking: true,
                 is_seed: false,
-                in_flight: HashSet::new(),
+                in_flight: HashMap::new(),
+                last_progress: Instant::now(), sample_start: Instant::now(), sample_bytes: 0, rate: 0.0,
                 current_piece: None,
                 bytes_downloaded: 0,
                 connected_at: Instant::now(),
@@ -1255,13 +1431,22 @@ impl SwarmCoordinator {
 
     fn release_dial_slot(&self, addr: SocketAddr) {
         let mut st = self.inner.lock().unwrap();
+        Self::cool_down(&mut st, addr);
+        self.notify.notify_one();
+    }
+
+    fn cool_down(st: &mut SwarmInner, addr: SocketAddr) {
         st.active_addrs.remove(&addr);
+        let retry = st.retries.entry(addr).or_insert(Retry { failures: 0, next_retry_at: Instant::now() });
+        retry.failures = retry.failures.saturating_add(1);
+        retry.next_retry_at = Instant::now() + Duration::from_secs(1 << retry.failures.min(7));
     }
 
     fn unregister_peer(&self, conn_id: u64) {
         let mut st = self.inner.lock().unwrap();
         if let Some(peer) = st.peers.remove(&conn_id) {
-            st.active_addrs.remove(&peer.addr);
+            Self::cool_down(&mut st, peer.addr);
+            self.notify.notify_one();
             let count = st.meta.piece_count();
             for idx in 0..count {
                 if peer.bitfield.has(idx) {
@@ -1278,6 +1463,14 @@ impl SwarmCoordinator {
             }
             self.notify.notify_waiters();
         }
+    }
+
+    fn stalled(&self, id: u64) -> bool {
+        let st = self.inner.lock().unwrap();
+        st.peers.get(&id).is_none_or(|p| {
+            p.last_progress.elapsed() >= Duration::from_secs(if p.peer_choking { 15 } else { 30 })
+                || p.in_flight.values().any(|sent| sent.elapsed() >= Duration::from_secs(12))
+        })
     }
 
     fn is_peer_banned(&self, conn_id: u64) -> bool {
@@ -1381,6 +1574,8 @@ impl SwarmCoordinator {
             Some(p) => (p.peer_choking, p.banned, p.bitfield.clone(), p.in_flight.len()),
             None => return out,
         };
+        let rate = st.peers[&conn_id].rate;
+        let pipeline_depth = adaptive_window(rate).min(pipeline_depth.max(1));
         if peer_choking || peer_banned || current_in_flight >= pipeline_depth {
             return out;
         }
@@ -1503,7 +1698,7 @@ impl SwarmCoordinator {
 
         if let Some(peer) = st.peers.get_mut(&conn_id) {
             for req in &out {
-                peer.in_flight.insert((req.index, req.begin));
+                peer.in_flight.insert((req.index, req.begin), Instant::now());
                 peer.current_piece = Some(req.index);
             }
         }
@@ -1520,9 +1715,8 @@ impl SwarmCoordinator {
     ) -> BlockOutcome {
         let mut st = self.inner.lock().unwrap();
         st.wire_bytes = st.wire_bytes.saturating_add(block.len() as u64);
-        if let Some(peer) = st.peers.get_mut(&conn_id) {
-            peer.in_flight.remove(&(index, begin));
-            peer.bytes_downloaded = peer.bytes_downloaded.saturating_add(block.len() as u64);
+        if !st.peers.get_mut(&conn_id).is_some_and(|peer| peer.in_flight.remove(&(index, begin)).is_some()) {
+            return BlockOutcome::DuplicateOrStale;
         }
 
         let idx_usize = index as usize;
@@ -1552,7 +1746,21 @@ impl SwarmCoordinator {
         asm.block_contributors[b_idx] = Some(conn_id);
         asm.received_count += 1;
 
-        if asm.received_count == asm.block_received.len() {
+        let ready = asm.received_count == asm.block_received.len();
+        let peer = st.peers.get_mut(&conn_id).unwrap();
+        peer.last_progress = Instant::now();
+        peer.bytes_downloaded += expected_len as u64;
+        peer.sample_bytes += expected_len;
+        let elapsed = peer.sample_start.elapsed().as_secs_f64();
+        if elapsed >= 0.20 {
+            let sample = peer.sample_bytes as f64 / elapsed;
+            peer.rate = if peer.rate == 0.0 { sample } else { peer.rate * 0.65 + sample * 0.35 };
+            peer.sample_start = Instant::now();
+            peer.sample_bytes = 0;
+        }
+        let addr = peer.addr;
+        st.retries.remove(&addr);
+        if ready {
             let finished = st.in_progress.remove(&index).unwrap();
             let mut unique_ids: Vec<u64> = Vec::new();
             for c in finished.block_contributors.into_iter().flatten() {
@@ -1625,19 +1833,17 @@ impl SwarmCoordinator {
         self.inner.lock().unwrap().peers.len()
     }
 
-    fn known_available_peer_count(&self) -> usize {
-        let st = self.inner.lock().unwrap();
-        st.known_addrs
-            .iter()
-            .filter(|a| !st.banned_addrs.contains(*a))
-            .count()
-    }
-
-    fn take_dirty_pieces(&self) -> usize {
+    async fn checkpoint(&self, sink: &dyn Sink, eof: Option<u64>) -> Result<(), Fault> {
+        let (dirty, bytes) = {
+            let st = self.inner.lock().unwrap();
+            (st.dirty_pieces, st.verified_bytes)
+        };
+        sink.checkpoint(eof).await?;
         let mut st = self.inner.lock().unwrap();
-        let d = st.dirty_pieces;
-        st.dirty_pieces = 0;
-        d
+        // Pieces accepted during the flush must remain dirty for the next checkpoint.
+        st.dirty_pieces -= dirty;
+        st.durable_bytes = bytes;
+        Ok(())
     }
 
     fn all_required_verified(&self) -> bool {
@@ -1755,17 +1961,38 @@ impl SwarmCoordinator {
             upload_speed_bps: ul_bps,
             uploaded_bytes: st.uploaded_bytes,
             share_ratio,
-            files: st.meta.to_file_entries(&st.selected_files),
+            files: Vec::new(),
+            is_private: st.meta.is_private,
+            sequential: st.sequential,
+            trackers_ok: st.trackers_ok,
+            trackers_total: st.trackers_total,
+            dht_active: !status.is_terminal() && st.dht_active,
+            discovered_peers: st.known_addrs.len() as u32,
+            handshaked_peers: st.handshakes.len() as u32,
+            active_downloading_peers: if status.is_terminal() { 0 } else {
+                st.peers.values().filter(|p| !p.peer_choking && !p.in_flight.is_empty()).count() as u32
+            },
+            known_availability_pct: {
+                let mut needed = 0u64;
+                let mut available = 0u64;
+                for (i, &required) in st.required.iter().enumerate() {
+                    if required { needed += 1; available += u64::from(st.verified[i] || st.availability[i] > 0); }
+                }
+                (available * 100 / needed.max(1)) as u32
+            },
         };
 
         let snap = ProgressSnapshot {
+            integrity_state: None,
+            diagnostic_code: None,
+            diagnostic_hint: None,
             id: task_id,
             epoch,
             seq: 0,
             status,
             total_bytes: Some(selected_total),
             accepted_bytes,
-            durable_bytes: accepted_bytes,
+            durable_bytes: st.durable_bytes.min(selected_total),
             wire_bytes: st.wire_bytes,
             useful_bps: dl_bps,
             eta_ms,
@@ -1944,6 +2171,7 @@ async fn run_peer_session(
 
     let mut keepalive_tick = interval(Duration::from_secs(30));
     keepalive_tick.tick().await; // consume immediate first tick
+    let mut frames = PeerFrameReader::default();
     let mut refill_tick = interval(Duration::from_millis(120));
 
     loop {
@@ -1952,7 +2180,7 @@ async fn run_peer_session(
         }
 
         tokio::select! {
-            msg_res = read_message(&mut stream) => {
+            msg_res = frames.next(&mut stream) => {
                 let msg = msg_res?;
                 match msg {
                     PeerMessage::KeepAlive => {}
@@ -2142,7 +2370,7 @@ async fn run_peer_session(
                             let mut st = swarm.inner.lock().unwrap();
                             st.peers
                                 .get_mut(&conn_id)
-                                .is_some_and(|p| p.in_flight.remove(&(index, begin)))
+                                .is_some_and(|p| p.in_flight.remove(&(index, begin)).is_some())
                         };
                         if had_in_flight {
                             write_message(&mut stream, &PeerMessage::Cancel { index, begin, length }).await?;
@@ -2155,6 +2383,8 @@ async fn run_peer_session(
                 }
             }
             _ = refill_tick.tick() => {
+                // Unregistering releases every outstanding block for immediate reassignment.
+                if swarm.stalled(conn_id) { return Ok(()); }
                 // Pick up newly freed pieces (e.g. after another peer disconnected or failed SHA-1).
                 let reqs = swarm.next_requests(conn_id, config.pipeline_depth);
                 for r in reqs {
@@ -2169,5 +2399,95 @@ async fn run_peer_session(
                 write_message(&mut stream, &PeerMessage::KeepAlive).await?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pdm_core::Store;
+
+    #[test]
+    fn torrent_tree_sent_once_per_metadata_change_and_released() {
+        let engine = TorrentEngine::default();
+        let id = [7; 16];
+        for selected in [true, false] {
+            let stats = TorrentStats {
+                files: vec![TorrentFileEntry {
+                    index: 0,
+                    path: "video".into(),
+                    length: 1024,
+                    selected,
+                }],
+                ..Default::default()
+            };
+            engine.stats_registry.lock().unwrap().insert(
+                id,
+                LiveStats {
+                    stats,
+                    files_changed: true,
+                },
+            );
+            assert_eq!(
+                engine.take_progress_update(id).unwrap().files[0].selected,
+                selected
+            );
+            assert!(engine.take_progress_update(id).unwrap().files.is_empty());
+            assert_eq!(engine.latest_stats(id).unwrap().files.len(), 1);
+        }
+        engine.forget_progress(id);
+        assert!(engine.latest_stats(id).is_none());
+    }
+
+    fn swarm() -> SwarmCoordinator {
+        let raw = b"d4:infod6:lengthi4e4:name1:x12:piece lengthi16384e6:pieces20:12345678901234567890ee";
+        let meta = TorrentMeta::from_torrent_bytes(raw).unwrap();
+        SwarmCoordinator::new(Arc::new(meta), vec![true], vec![true], vec![false], SegmentOverview::new(4), 0, 0, false)
+    }
+
+    #[tokio::test]
+    async fn dirty_bytes_survive_checkpoint_failure_and_commit_on_retry() {
+        let dir = std::env::temp_dir().join(format!("bt-cp-{}", rand::random::<u64>()));
+        let store = crate::LocalFsStore::with_meta_dir(dir.join("meta"));
+        let sink = store.open(vec![4;16], pdm_core::Layout::single_file(dir.join("bytes"), Some(4), None)).await.unwrap();
+        let lease = sink.claim(0..4).await.unwrap();
+        sink.write(lease, 0, b"abcd".to_vec()).await.unwrap();
+        sink.accept(lease, 0..1).await.unwrap();
+        sink.release(lease).await.unwrap();
+        let swarm = swarm();
+        swarm.on_piece_verified(0);
+        let snap = || swarm.build_telemetry([4;16], 9, TaskStatus::Running, 0, 0, 4).0;
+        std::fs::rename(dir.join("meta"),dir.join("saved")).unwrap();
+        assert!(swarm.checkpoint(sink.as_ref(), None).await.is_err());
+        assert_eq!((snap().accepted_bytes, snap().durable_bytes), (4,0));
+        assert_eq!(swarm.inner.lock().unwrap().dirty_pieces, 1);
+        std::fs::rename(dir.join("saved"),dir.join("meta")).unwrap();
+        swarm.checkpoint(sink.as_ref(), None).await.unwrap();
+        assert_eq!(snap().durable_bytes, 4);
+        assert_eq!(swarm.inner.lock().unwrap().dirty_pieces, 0);
+        drop(sink);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rate_window_timeout_reassignment_and_cooldown() {
+        assert_eq!(adaptive_window(5000.0), 16);
+        assert_eq!(adaptive_window(2.0 * 1024.0 * 1024.0), 64);
+        assert_eq!(adaptive_window(1e9), 128);
+        let swarm = swarm();
+        let peers = ["127.0.0.1:1111".parse().unwrap(), "127.0.0.1:2222".parse().unwrap()];
+        swarm.add_discovered_peers(&peers);
+        let id = swarm.register_peer(peers[0]);
+        swarm.set_peer_bitfield(id, vec![0x80]);
+        swarm.set_peer_choking(id, false);
+        assert_eq!(swarm.next_requests(id, 128).len(), 1);
+        *swarm.inner.lock().unwrap().peers.get_mut(&id).unwrap().in_flight.get_mut(&(0,0)).unwrap() -= Duration::from_secs(13);
+        assert!(swarm.stalled(id));
+        swarm.unregister_peer(id);
+        assert_eq!(swarm.take_peers_to_dial(2), [peers[1]]);
+        let other = swarm.register_peer(peers[1]);
+        swarm.set_peer_bitfield(other, vec![0x80]);
+        swarm.set_peer_choking(other, false);
+        assert_eq!(swarm.next_requests(other,128)[0].index, 0);
     }
 }

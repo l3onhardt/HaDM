@@ -48,6 +48,7 @@ pub fn select(
         None
     };
     Ok(ResolvedSource {
+        original_headers: None,
         original_url: url.into(),
         media_identity: plan.summary.identity.clone(),
         thumbnail_id: plan.summary.metadata.thumbnail_id.clone(),

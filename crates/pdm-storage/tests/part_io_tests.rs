@@ -714,3 +714,42 @@ fn space_budget_virtual_reservation_and_disk_full_guard() {
     drop(r2);
     assert_eq!(budget.reserved_for(&vol), 0);
 }
+
+#[test]
+fn old_resource_hash_part_migrates_to_real_task_and_epoch() {
+    use pdm_storage::path_util::{staging_paths_for, task_staging_paths};
+    block_on(async {
+        let store = PartStore::default();
+        let dir = temp_dir("legacy");
+        let target = dir.join("bytes.dat");
+        let layout = Layout::single_file(target.clone(), Some(4), None);
+        let identity = b"https://example.org/file|strong-etag".to_vec();
+        let legacy = blake3::hash(&identity);
+        let old_id = legacy.as_bytes()[..16].try_into().unwrap();
+        let sink = store.open_task(OpenTaskOptions { task_id: old_id, execution_epoch: 2,
+            identity_key: identity.clone(), layout: layout.clone(), strong_validator: true,
+            expected_sha256: None, conflict_policy: None, mark_of_the_web: None, infer_missing_extension: None }).unwrap();
+        let lease = sink.claim(0..4).await.unwrap();
+        sink.write(lease, 0, b"data".to_vec()).await.unwrap();
+        sink.accept(lease, 0..1).await.unwrap();
+        sink.release(lease).await.unwrap();
+        sink.checkpoint(None).await.unwrap();
+        let paths = sink.primary_staging().clone();
+        drop(sink);
+        let old = staging_paths_for(&target, &legacy.to_hex()[..8]);
+        fs::rename(paths.part, &old.part).unwrap();
+        fs::rename(paths.meta, old.meta).unwrap();
+        let task_id = new_task_id();
+        let sink = store.open_for_task(pdm_core::storage::StoreRequest { resume_policy: None, task_id, execution_epoch: 17,
+            resource_identity: identity, expected_sha256: Some(sha256_bytes(b"data")), directory_root: None }, layout).await.unwrap();
+        assert!(bitmap_get(&sink.resume().await.unwrap().bits, 0));
+        let paths = task_staging_paths(&target, &task_id);
+        assert!(paths.part.exists() && !old.part.exists());
+        let header = decode_meta_v1(&fs::read(&paths.meta).unwrap()).unwrap().header;
+        assert_eq!(header.task_id, task_id);
+        assert_eq!(header.execution_epoch, 17);
+        sink.publish().await.unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"data");
+        fs::remove_dir_all(dir).unwrap();
+    });
+}

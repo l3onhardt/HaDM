@@ -37,6 +37,52 @@ impl FileIdentity {
     }
 }
 
+/// Identity captured before publication. Directories are explicit entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedPath {
+    pub path: PathBuf,
+    pub identity: FileIdentity,
+    pub directory: bool,
+}
+
+impl OwnedPath {
+    pub fn verify(&self) -> io::Result<()> {
+        let meta = self.path.symlink_metadata()?;
+        if meta.file_type().is_symlink() || meta.is_dir() != self.directory
+            || file_identity_from_path(&self.path)? != self.identity {
+            return Err(io::Error::other("file identity changed"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn remove(&self) -> io::Result<()> {
+        use std::os::windows::{fs::{OpenOptionsExt, MetadataExt}, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        // DELETE through the verified handle, so a path swap cannot redirect deletion.
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.path)?;
+        let meta = handle.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || meta.is_dir() != self.directory || file_identity(&handle)? != self.identity {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "file identity changed"));
+        }
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let ok = unsafe { SetFileInformationByHandle(handle.as_raw_handle(), FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(), std::mem::size_of_val(&disposition) as u32) };
+        if ok == 0 { return Err(io::Error::last_os_error()); }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn remove(&self) -> io::Result<()> {
+        self.verify().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if self.directory { std::fs::remove_dir(&self.path) } else { std::fs::remove_file(&self.path) }
+    }
+}
+
 /// Result of probing a target directory's backing volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeProbe {
@@ -264,7 +310,11 @@ mod imp {
     }
 
     pub fn file_identity_from_path(path: &Path) -> io::Result<FileIdentity> {
-        let opened = OpenOptions::new().read(true).open(maybe_extended_length(path))?;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        let opened = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(maybe_extended_length(path))?;
         file_identity(&opened)
     }
 
@@ -577,7 +627,7 @@ mod imp {
         }
         let err = io::Error::last_os_error();
         let code = err.raw_os_error().unwrap_or(0) as u32;
-        if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {
+        if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS || dst.symlink_metadata().is_ok() {
             AtomicRenameOutcome::AlreadyExists
         } else if code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION {
             AtomicRenameOutcome::TransientLock(err)
@@ -704,6 +754,17 @@ mod imp {
     pub fn try_atomic_rename_no_replace(src: &Path, dst: &Path) -> AtomicRenameOutcome {
         if dst.exists() {
             return AtomicRenameOutcome::AlreadyExists;
+        }
+        #[cfg(target_os = "linux")]
+        if src.is_dir() {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            let (Ok(from), Ok(to)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
+                return AtomicRenameOutcome::Error(io::ErrorKind::InvalidInput.into());
+            };
+            let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+            if result == 0 { return AtomicRenameOutcome::Renamed; }
+            let err = io::Error::last_os_error();
+            return if err.kind() == io::ErrorKind::AlreadyExists { AtomicRenameOutcome::AlreadyExists } else { AtomicRenameOutcome::Error(err) };
         }
         match fs::hard_link(src, dst) {
             Ok(()) => match fs::remove_file(src) {

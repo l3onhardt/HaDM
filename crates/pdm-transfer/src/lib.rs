@@ -163,6 +163,7 @@ pub struct TransferHost {
     bucket: Mutex<TokenBucket>,
     global: Arc<Mutex<TokenBucket>>,
     progress_tx: mpsc::Sender<ProgressSnapshot>,
+    pending_terminal: Mutex<Option<ProgressSnapshot>>,
 }
 
 impl TransferHost {
@@ -195,6 +196,7 @@ impl TransferHost {
             global,
             bucket: Mutex::new(TokenBucket::new(initial_control.speed_limit_bps)),
             progress_tx,
+            pending_terminal: Mutex::new(None),
         });
         (host, tx)
     }
@@ -266,7 +268,11 @@ impl Host for TransferHost {
     }
 
     fn report(&self, progress: ProgressSnapshot) {
-        let _ = self.progress_tx.try_send(progress);
+        if let Err(mpsc::error::TrySendError::Full(snapshot)) = self.progress_tx.try_send(progress)
+            && (snapshot.status == TaskStatus::Paused || snapshot.status.is_terminal())
+        {
+            *self.pending_terminal.lock().unwrap() = Some(snapshot);
+        }
     }
 }
 
@@ -298,7 +304,6 @@ struct ProfiledHttpStack {
 /// `TorrentEngine` (BEP-3/5/9/10/15), and `MockEngine`.
 pub struct TransferRuntime {
     pub part_store: Arc<PartStore>,
-    pub torrent_store: Arc<LocalFsStore>,
     pub memory_store: Arc<MemoryStore>,
     pub ctx_registry: Arc<TaskContextRegistry>,
     pub user_transport: Arc<dyn HttpTransport>,
@@ -385,7 +390,6 @@ impl TransferRuntime {
 
         Ok(Arc::new(Self {
             part_store: Arc::new(PartStore::new(PartStoreConfig::default())),
-            torrent_store: Arc::new(LocalFsStore::new()),
             memory_store: Arc::new(MemoryStore::new()),
             ctx_registry,
             user_transport: user_default.transport.clone(),
@@ -737,6 +741,95 @@ struct ActiveTaskHandle {
     control_tx: watch::Sender<EngineControl>,
     host: Arc<TransferHost>,
     task_id_bytes: TaskId,
+    expected_sha256: Option<[u8;32]>,
+}
+
+/// Keep the same read future alive across idle ticks, even with a partial length header.
+async fn send_profile(
+    tx: &mpsc::Sender<TransferEvent>,
+    id: &str,
+    epoch: u64,
+    shared: &Mutex<pdm_net::probe::PerformanceProfile>,
+) {
+    let p = shared.lock().unwrap().clone();
+    if p.safe_connections == 0 {
+        return;
+    }
+    let profile = pdm_ipc::control::HostProfile {
+        origin: p.origin,
+        safe_connections: p.safe_connections,
+        h2: p.h2,
+        h3: p.h3,
+        rtt_ms: p.rtt_ms,
+        backoff_until_ms: p.backoff_until_ms,
+    };
+    let _ = tx
+        .send(TransferEvent::Profile {
+            task_id: id.into(),
+            epoch,
+            profile,
+        })
+        .await;
+}
+
+async fn next_command<R: AsyncRead + Unpin>(reader: &mut R, inflight: &AtomicUsize,
+    deadline: &mut tokio::time::Instant, idle: Duration, events: &mpsc::Sender<TransferEvent>,
+) -> io::Result<Option<TransferCommand>> {
+    let read = read_ctl_frame(reader);
+    tokio::pin!(read);
+    loop {
+        tokio::select! {
+            result = &mut read => return result,
+            _ = tokio::time::sleep_until(*deadline) => {
+                if inflight.load(Ordering::SeqCst) == 0 {
+                    let _ = events.send(TransferEvent::IdleExiting).await;
+                    return Ok(None);
+                }
+                *deadline = tokio::time::Instant::now() + idle;
+            }
+        }
+    }
+}
+
+/// The sole writer serializes all chunks and their terminal event without interleaving.
+async fn write_event<W: AsyncWrite + Unpin>(writer: &mut W, mut ev: TransferEvent) -> io::Result<()> {
+    match &mut ev {
+        TransferEvent::Progress {task_id, epoch, torrent: Some(stats), ..} if !stats.files.is_empty() => {
+            for files in file_batches(&stats.files, |f| f.path.len()) {
+                write_ctl_frame(writer, &TransferEvent::FileBatch {
+                    task_id: task_id.clone(), epoch: *epoch, files: files.to_vec(), owned: vec![],
+                }).await?;
+            }
+            stats.files.clear();
+        }
+        TransferEvent::Finished {task_id, epoch, owned, ..} if owned.len() > 1 => {
+            for paths in file_batches(owned, |f| f.path.len()) {
+                write_ctl_frame(writer, &TransferEvent::FileBatch {
+                    task_id: task_id.clone(), epoch: *epoch, files: vec![], owned: paths.to_vec(),
+                }).await?;
+            }
+            owned.clear();
+        }
+        _ => {}
+    }
+    write_ctl_frame(writer, &ev).await
+}
+
+fn file_batches<T>(mut entries: &[T], path_size: impl Fn(&T) -> usize) -> impl Iterator<Item=&[T]> {
+    std::iter::from_fn(move || {
+        if entries.is_empty() { return None; }
+        // JSON can escape a byte as six bytes. Reserve header and fixed per-entry fields.
+        let mut budget = MAX_CONTROL_FRAME_BYTES - 1024;
+        let count = entries.iter().take_while(|entry| {
+            let size = path_size(entry) * 6 + 256;
+            if size > budget { return false; }
+            budget -= size;
+            true
+        }).count().max(1);
+        let (batch, rest) = entries.split_at(count);
+        entries = rest;
+        Some(batch)
+    })
 }
 
 /// Runs the `.ctl` Named Pipe worker loop until `DrainAndExit`, idle timeout, or EOF.
@@ -769,7 +862,7 @@ where
 
     let writer_handle = tokio::spawn(async move {
         while let Some(ev) = ev_rx.recv().await {
-            if write_ctl_frame(&mut writer, &ev).await.is_err() {
+            if write_event(&mut writer, ev).await.is_err() {
                 break;
             }
         }
@@ -784,23 +877,7 @@ where
     let inflight_count = Arc::new(AtomicUsize::new(0));
     let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
 
-    loop {
-        let sleep_fut = tokio::time::sleep_until(idle_deadline);
-        tokio::pin!(sleep_fut);
-
-        tokio::select! {
-            _ = &mut sleep_fut => {
-                if inflight_count.load(Ordering::SeqCst) == 0 {
-                    let _ = ev_tx.send(TransferEvent::IdleExiting).await;
-                    break;
-                }
-                idle_deadline = tokio::time::Instant::now() + idle_timeout;
-            }
-            cmd_res = read_ctl_frame::<_, TransferCommand>(&mut reader) => {
-                let Some(cmd) = cmd_res? else {
-                    // Daemon closed .ctl pipe -> exit cleanly
-                    break;
-                };
+    while let Some(cmd) = next_command(&mut reader, &inflight_count, &mut idle_deadline, idle_timeout, &ev_tx).await? {
                 if !matches!(cmd, TransferCommand::SetGlobalLimit { .. }) {
                     idle_deadline = tokio::time::Instant::now() + idle_timeout;
                 }
@@ -916,6 +993,7 @@ where
                                     HttpRequestMeta {
                                         method: Method::GET,
                                         headers: wire_headers_to_map(Some(&hdrs)),
+                                        expected_sha256: handle.expected_sha256,
                                         body: None,
                                         ..HttpRequestMeta::default()
                                     },
@@ -935,7 +1013,9 @@ where
                         }
                     }
                     TransferCommand::StartTask {
-                        resolved,tool_paths,
+                        host_profile, strict_http_resume, original_scope, confirm_sample_resume, chunk_sha256,
+                        resolved, tool_paths, expected_sha256, selected_files_mask,
+                        sequential, max_peers_per_torrent, private_torrent,
                         task_id,
                         epoch,
                         uri,
@@ -963,7 +1043,7 @@ where
                         from_browser,
                     } => {
                         let Ok(id_bytes) = pdm_core::task::task_id_from_str(&task_id) else {
-                            let _ = ev_tx.send(TransferEvent::Finished {
+                            let _ = ev_tx.send(TransferEvent::Finished { owned: vec![],
                                 task_id,
                                 epoch,
                                 outcome: TransferOutcome::Failed,
@@ -976,11 +1056,26 @@ where
 
                         if let Ok(url) = Url::parse(&uri) && matches!(url.scheme(), "http" | "https")
                             && let Err(fault) = SsrfPolicy::strict().validate_url_static(&url) {
-                            let _ = ev_tx.send(TransferEvent::Finished {
+                            let _ = ev_tx.send(TransferEvent::Finished { owned: vec![],
                                 task_id, epoch, outcome: TransferOutcome::Failed, final_path: None, output_bytes: None, error: Some(fault_to_wire(&fault)),
                             }).await;
                             continue;
                         }
+                        let profile = Arc::new(Mutex::new(host_profile.map(|p| pdm_net::probe::PerformanceProfile {
+                            origin: p.origin, safe_connections: p.safe_connections, h2: p.h2, h3: p.h3,
+                            rtt_ms: p.rtt_ms, backoff_until_ms: p.backoff_until_ms,
+                        }).unwrap_or_default()));
+                        let chunks = chunk_sha256.iter().map(|hex| {
+                            let mut bytes = [0u8; 32];
+                            hex::decode_to_slice(hex, &mut bytes).map(|_| bytes)
+                        }).collect::<Result<Vec<_>, _>>();
+                        let Ok(chunks) = chunks else {
+                            let _ = ev_tx.send(TransferEvent::Finished { owned: vec![], task_id, epoch,
+                                outcome: TransferOutcome::Failed, final_path: None, output_bytes: None,
+                                error: Some(fault_to_wire(&Fault::new("VALIDATION_ERROR", "Invalid chunk hashes", false))),
+                            }).await;
+                            continue;
+                        };
                         let header_map = wire_headers_to_map(headers.as_deref());
                         let body = post_body_base64
                             .as_deref()
@@ -993,7 +1088,12 @@ where
                                     Some(WireHttpMethod::Post) => Method::POST,
                                     _ => Method::GET,
                                 },
+                                policy: pdm_net::probe::HttpPolicy {
+                                    strict: strict_http_resume, original_scope, confirm_sample_resume,
+                                    chunks: chunks.into(), profile: profile.clone(),
+                                },
                                 headers: header_map.clone(),
+                                expected_sha256,
                                 body,
                                 ..HttpRequestMeta::default()
                             },
@@ -1031,6 +1131,7 @@ where
                                 control_tx,
                                 host: host.clone(),
                                 task_id_bytes: id_bytes,
+                                expected_sha256,
                             },
                         );
 
@@ -1041,12 +1142,29 @@ where
                         // Forward ProgressSnapshots -> TransferEvent::Progress + Checkpoint
                         let ev_tx_prog = ev_tx.clone();
                         let tid_prog = task_id.clone();
-                        let torrent_eng_prog = runtime.torrent_engine.clone();
+                        let mut torrent_engine = runtime.torrent_engine.as_ref().clone();
+                        torrent_engine.config.private_torrent = private_torrent;
+                        torrent_engine.config.sequential = sequential;
+                        torrent_engine.config.selected_files_mask = selected_files_mask;
+                        torrent_engine.config.expected_sha256 = expected_sha256;
+                        if let Some(limit) = max_peers_per_torrent {
+                            torrent_engine.config.max_peers_per_torrent = usize::from(limit.max(1));
+                        }
+                        let torrent_eng_prog = torrent_engine.clone();
                         let prog_handle = tokio::spawn(async move {
+                            let mut last_profile = None;
+                            let mut last_integrity = None;
                             let mut last_durable = 0u64;
                             let mut last_accepted = 0u64;
                             let mut cp_seq = 0u64;
                             while let Some(snap) = prog_rx.recv().await {
+                                if snap.transient_error.as_ref().is_some_and(|e| e.code == "RATE_LIMITED")
+                                    || last_profile.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(1)) {
+                                    send_profile(&ev_tx_prog, &tid_prog, epoch, &profile).await;
+                                    last_profile = Some(Instant::now());
+                                }
+                                let integrity_state = snap.integrity_state.filter(|value| Some(*value) != last_integrity);
+                                last_integrity = integrity_state.or(last_integrity);
                                 last_accepted = snap.accepted_bytes.max(last_accepted);
                                 if snap.durable_bytes > last_durable {
                                     last_durable = snap.durable_bytes;
@@ -1069,7 +1187,18 @@ where
                                     _ => None,
                                 });
                                 let torrent = if proto == Some(WireProtocol::Bt) {
-                                    torrent_eng_prog.latest_stats(id_bytes).map(|ts| TorrentStats {
+                                    torrent_eng_prog.take_progress_update(id_bytes).map(|ts| {
+                                        TorrentStats {
+                                        trackers_ok: ts.trackers_ok,
+                                        trackers_total: ts.trackers_total,
+                                        dht_active: ts.dht_active,
+                                        discovered_peers: ts.discovered_peers,
+                                        handshaked_peers: ts.handshaked_peers,
+                                        active_downloading_peers: ts.active_downloading_peers,
+                                        known_availability_pct: ts.known_availability_pct,
+                                        is_private: ts.is_private,
+                                        sequential: ts.sequential,
+
                                         info_hash: ts.info_hash,
                                         peers_connected: ts.peers_connected,
                                         seeds_connected: ts.seeds_connected,
@@ -1086,7 +1215,7 @@ where
                                                 selected: f.selected,
                                             })
                                             .collect(),
-                                    })
+                                    }})
                                 } else {
                                     None
                                 };
@@ -1112,6 +1241,9 @@ where
                                     .collect();
                                 let _ = ev_tx_prog
                                     .send(TransferEvent::Progress {
+                                        integrity_state: integrity_state.map(|v| v.as_str().into()),
+                                        diagnostic_code: snap.diagnostic_code,
+                                        diagnostic_hint: snap.diagnostic_hint,
                                         task_id: tid_prog.clone(),
                                         epoch: snap.epoch,
                                         seq: snap.seq,
@@ -1133,6 +1265,8 @@ where
                                     })
                                     .await;
                             }
+                            torrent_eng_prog.forget_progress(id_bytes);
+                            send_profile(&ev_tx_prog, &tid_prog, epoch, &profile).await;
                             last_accepted
                         });
 
@@ -1162,7 +1296,11 @@ where
                                     || uri.to_ascii_lowercase().contains(".m3u8")
                                     || uri.to_ascii_lowercase().contains(".mpd"));
 
-                            let scratch_dir = std::env::temp_dir().join("pdm-scratch");
+                            let scratch_dir = if is_media || resolved.is_some() {
+                                desc.destination.parent().unwrap_or_else(|| std::path::Path::new(".")).join(".pdm-staging")
+                            } else {
+                                std::env::temp_dir().join("pdm-scratch")
+                            };
                             let mut exec_desc = desc;
                             if is_torrent
                                 && let Some(ref b64) = torrent_base64
@@ -1180,14 +1318,16 @@ where
                             } else {
                                 ffmpeg_path
                             };
-                            let execution_store = Arc::new(rt.part_store.for_execution());
+                            let execution_store = Arc::new(rt.part_store.bind(id_bytes, epoch, expected_sha256));
+                            let bt_store = Arc::new(LocalFsStore::new());
                             let store: Arc<dyn Store> = if is_mock {
                                 rt.memory_store.clone()
                             } else if is_torrent {
-                                rt.torrent_store.clone()
+                                bt_store.clone()
                             } else {
                                 execution_store.clone()
                             };
+                            let mut execution_control = host.control_rx.clone();
                             let cx = Context {
                                 epoch,
                                 scratch: scratch_dir,
@@ -1197,93 +1337,17 @@ where
 
                             let report = Arc::new(Mutex::new(pdm_media::engine::MediaReport::default()));
                             let mut probe = None;
-                            let run_res: Result<Exit, Fault> = if let Some(src)=resolved {
-                                match rt.stack_for(from_browser,http3_enabled,tls_profile,proxy,ffmpeg_path){
-                                    Ok(stack)=>resolved::execute(&rt,&stack,&exec_desc,cx,src,tool_paths,container_hint).await,
-                                    Err(e)=>Err(e),
-                                }
-                            } else if is_mock {
-                                match pdm_core::ProtocolEngine::probe(
-                                    rt.mock_engine.as_ref(),
-                                    &exec_desc,
-                                    cx,
-                                )
-                                .await
-                                {
-                                    Ok(prep) => prep.session.run(selection).await,
-                                    Err(e) => Err(e),
-                                }
-                            } else if is_torrent {
-                                match pdm_core::ProtocolEngine::probe(
-                                    rt.torrent_engine.as_ref(),
-                                    &exec_desc,
-                                    cx,
-                                )
-                                .await
-                                {
-                                    Ok(prep) => prep.session.run(selection).await,
-                                    Err(e) => Err(e),
-                                }
-                            } else {
-                                match rt.stack_for(from_browser, http3_enabled, tls_profile, proxy, ffmpeg_path) {
-                                    Ok(stack) if is_paired => {
-                                        let spec = pdm_core::PairedMediaSpec {
-                                            video_headers: Default::default(),
-                                            audio_headers: Default::default(),
-                                            video_backup_urls: vec![],
-                                            audio_backup_urls: vec![],
-                                            video_url: uri.clone(),
-                                            audio_url,
-                                            manifest_format: manifest_format.map(|f| match f {
-                                                WireMediaProtocol::Hls => {
-                                                    pdm_core::MediaManifestFormat::Hls
-                                                }
-                                                WireMediaProtocol::Dash => {
-                                                    pdm_core::MediaManifestFormat::Dash
-                                                }
-                                                WireMediaProtocol::Paired => {
-                                                    pdm_core::MediaManifestFormat::Paired
-                                                }
-                                                WireMediaProtocol::Progressive => {
-                                                    pdm_core::MediaManifestFormat::Progressive
-                                                }
-                                            }),
-                                            video_size,
-                                            audio_size,
-                                            container_hint,
-                                        };
-                                        match stack
-                                            .media_engine
-                                            .reporting_to(report.clone())
-                                            .probe_paired(&exec_desc, cx, &spec, header_map)
-                                            .await
-                                        {
-                                            Ok(prep) => prep.session.run(selection).await,
+                            let run_res: Result<Exit, Fault> = tokio::select! {
+                                biased;
+                                result = async {
+                                    if let Some(src) = resolved {
+                                        match rt.stack_for(from_browser, http3_enabled, tls_profile, proxy, ffmpeg_path) {
+                                            Ok(stack) => resolved::execute(&rt, &stack, &exec_desc, cx, src, tool_paths, container_hint).await,
                                             Err(e) => Err(e),
                                         }
-                                    }
-                                    Ok(stack) if is_media => {
-                                        match stack
-                                            .media_engine
-                                            .reporting_to(report.clone())
-                                            .probe_with_manifest(
-                                                &exec_desc,
-                                                cx,
-                                                manifest_body.as_deref(),
-                                                header_map,
-                                            )
-                                            .await
-                                        {
-                                            Ok((mp, prep)) => {
-                                                probe = Some(mp);
-                                                prep.session.run(selection).await
-                                            },
-                                            Err(e) => Err(e),
-                                        }
-                                    }
-                                    Ok(stack) => {
+                                    } else if is_mock {
                                         match pdm_core::ProtocolEngine::probe(
-                                            stack.http_engine.as_ref(),
+                                            rt.mock_engine.as_ref(),
                                             &exec_desc,
                                             cx,
                                         )
@@ -1292,12 +1356,103 @@ where
                                             Ok(prep) => prep.session.run(selection).await,
                                             Err(e) => Err(e),
                                         }
+                                    } else if is_torrent {
+                                        match pdm_core::ProtocolEngine::probe(
+                                            &torrent_engine,
+                                            &exec_desc,
+                                            cx,
+                                        )
+                                        .await
+                                        {
+                                            Ok(prep) => prep.session.run(selection).await,
+                                            Err(e) => Err(e),
+                                        }
+                                    } else {
+                                        match rt.stack_for(from_browser, http3_enabled, tls_profile, proxy, ffmpeg_path) {
+                                            Ok(stack) if is_paired => {
+                                                let spec = pdm_core::PairedMediaSpec {
+                                                    video_headers: Default::default(),
+                                                    audio_headers: Default::default(),
+                                                    video_backup_urls: vec![],
+                                                    audio_backup_urls: vec![],
+                                                    video_url: uri.clone(),
+                                                    audio_url,
+                                                    manifest_format: manifest_format.map(|f| match f {
+                                                        WireMediaProtocol::Hls => {
+                                                            pdm_core::MediaManifestFormat::Hls
+                                                        }
+                                                        WireMediaProtocol::Dash => {
+                                                            pdm_core::MediaManifestFormat::Dash
+                                                        }
+                                                        WireMediaProtocol::Paired => {
+                                                            pdm_core::MediaManifestFormat::Paired
+                                                        }
+                                                        WireMediaProtocol::Progressive => {
+                                                            pdm_core::MediaManifestFormat::Progressive
+                                                        }
+                                                    }),
+                                                    video_size,
+                                                    audio_size,
+                                                    container_hint,
+                                                };
+                                                match stack
+                                                    .media_engine
+                                                    .reporting_to(report.clone())
+                                                    .probe_paired(&exec_desc, cx, &spec, header_map)
+                                                    .await
+                                                {
+                                                    Ok(prep) => prep.session.run(selection).await,
+                                                    Err(e) => Err(e),
+                                                }
+                                            }
+                                            Ok(stack) if is_media => {
+                                                match stack
+                                                    .media_engine
+                                                    .reporting_to(report.clone())
+                                                    .probe_with_manifest(
+                                                        &exec_desc,
+                                                        cx,
+                                                        manifest_body.as_deref(),
+                                                        header_map,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok((mp, prep)) => {
+                                                        probe = Some(mp);
+                                                        prep.session.run(selection).await
+                                                    },
+                                                    Err(e) => Err(e),
+                                                }
+                                            }
+                                            Ok(stack) => {
+                                                match pdm_core::ProtocolEngine::probe(
+                                                    stack.http_engine.as_ref(),
+                                                    &exec_desc,
+                                                    cx,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(prep) => prep.session.run(selection).await,
+                                                    Err(e) => Err(e),
+                                                }
+                                            }
+                                            Err(e) => Err(e),
+                                        }
                                     }
-                                    Err(e) => Err(e),
-                                }
+                                } => result,
+                                _ = async {
+                                    let _ = execution_control.wait_for(|ctrl| ctrl.intent != Intent::Run).await;
+                                    tokio::time::sleep(Duration::from_secs(25)).await;
+                                } => Err(Fault::new("PAUSE_TIMEOUT", "Transfer did not drain before the checkpoint deadline", true)),
                             };
 
-                            active_map.lock().unwrap().remove(&task_id);
+                            let handle = active_map.lock().unwrap().remove(&task_id);
+                            if let Some(handle) = handle {
+                                let pending = handle.host.pending_terminal.lock().unwrap().take();
+                                if let Some(snapshot) = pending {
+                                    let _ = handle.host.progress_tx.send(snapshot).await;
+                                }
+                            }
                             rt.ctx_registry.remove(&id_bytes);
 
                             // Wait for all Progress / Checkpoint frames to flush before Finished
@@ -1319,18 +1474,20 @@ where
                                     muxer: result.muxer.map(|m| m.as_str().to_string()),
                                 }).await;
                             }
-                            let actual_destination = execution_store.published_path()
-                                .map(|p| p.to_string_lossy().into_owned()).unwrap_or(destination);
-                            let out_bytes = std::fs::metadata(&actual_destination)
-                                .ok()
-                                .map(|m| m.len())
+                            let completed = matches!(run_res, Ok(Exit::Completed));
+                            let entries = if is_torrent { bt_store.owned_paths(completed) } else { execution_store.owned_paths(completed) };
+                            let actual_destination = entries.first().map(|p| p.path.to_string_lossy().into_owned()).unwrap_or(destination);
+                            let owned = entries.into_iter().map(|e| pdm_ipc::control::OwnedPathRecord {
+                                path: e.path.to_string_lossy().into_owned(), directory: e.directory, file_id: e.identity.to_bytes(),
+                            }).collect();
+                            let out_bytes = std::fs::metadata(&actual_destination).ok().filter(|m| m.is_file()).map(|m| m.len())
                                 .or(if last_accepted > 0 {
                                     Some(last_accepted)
                                 } else {
                                     None
                                 });
                             let fin_ev = match run_res {
-                                Ok(Exit::Completed) => TransferEvent::Finished {
+                                Ok(Exit::Completed) => TransferEvent::Finished { owned,
                                     task_id,
                                     epoch,
                                     outcome: TransferOutcome::Completed,
@@ -1338,7 +1495,7 @@ where
                                     output_bytes: out_bytes,
                                     error: None,
                                 },
-                                Ok(Exit::Paused) => TransferEvent::Finished {
+                                Ok(Exit::Paused) => TransferEvent::Finished { owned,
                                     task_id,
                                     epoch,
                                     outcome: TransferOutcome::Paused,
@@ -1346,7 +1503,7 @@ where
                                     output_bytes: None,
                                     error: None,
                                 },
-                                Ok(Exit::Cancelled) => TransferEvent::Finished {
+                                Ok(Exit::Cancelled) => TransferEvent::Finished { owned,
                                     task_id,
                                     epoch,
                                     outcome: TransferOutcome::Canceled,
@@ -1354,7 +1511,7 @@ where
                                     output_bytes: None,
                                     error: None,
                                 },
-                                Err(fault) => TransferEvent::Finished {
+                                Err(fault) => TransferEvent::Finished { owned,
                                     task_id,
                                     epoch,
                                     outcome: TransferOutcome::Failed,
@@ -1368,8 +1525,6 @@ where
                         });
                     }
                 }
-            }
-        }
     }
 
     for token in resolving.lock().unwrap().values() {
@@ -1454,6 +1609,47 @@ pub async fn run_mock_transfer_test(
 mod tests {
     use super::*;
     use pdm_core::decode_segment_map;
+
+    #[tokio::test]
+    async fn control_partial_header_and_payload_survive_idle_ticks() {
+        let (mut client, mut worker) = tokio::io::duplex(128);
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut raw = vec![];
+        write_ctl_frame(&mut raw, &TransferCommand::DrainAndExit).await.unwrap();
+        let send = async {
+            for chunk in [&raw[..1], &raw[1..7], &raw[7..]] {
+                client.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+        };
+        let inflight = AtomicUsize::new(1);
+        let mut deadline = tokio::time::Instant::now();
+        let read = next_command(&mut worker, &inflight, &mut deadline, Duration::from_millis(2), &tx);
+        let (_, cmd) = tokio::join!(send, read);
+        assert!(matches!(cmd.unwrap(), Some(TransferCommand::DrainAndExit)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn large_ownership_manifest_is_split_before_finished() {
+        let owned: Vec<_> = (0..16000).map(|i| pdm_ipc::control::OwnedPathRecord {
+            path: format!("directory/subfolder/very-long-file-name-{i}.bin"), file_id: [255;24], directory: false,
+        }).collect();
+        let mut raw = vec![];
+        write_event(&mut raw, TransferEvent::Finished {task_id: "task".into(), epoch: 5, owned: owned.clone(),
+            outcome: TransferOutcome::Completed, final_path: Some("directory".into()), output_bytes: Some(5), error:None}).await.unwrap();
+        let mut stream = raw.as_slice();
+        let mut result = vec![];
+        loop {
+            match read_ctl_frame(&mut stream).await.unwrap().unwrap() {
+                TransferEvent::FileBatch {owned, epoch: 5, ..} => result.extend(owned),
+                TransferEvent::Finished {owned, ..} => { result.extend(owned); break; }
+                _ => panic!(),
+            }
+        }
+        assert_eq!(result, owned);
+        assert!(stream.is_empty());
+    }
 
     #[tokio::test]
     async fn mock_engine_memory_store_end_to_end() {

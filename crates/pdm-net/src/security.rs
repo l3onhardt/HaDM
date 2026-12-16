@@ -304,13 +304,17 @@ pub fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+pub(crate) fn strip_credentials(headers: &mut HeaderMap) {
+    headers.remove(AUTHORIZATION);
+    headers.remove(COOKIE);
+    headers.remove(PROXY_AUTHORIZATION);
+}
+
 /// Strips sensitive authentication/cookie headers when redirecting across origins,
 /// and strips `Referer` when downgrading `https://` -> `http://`.
 pub fn strip_cross_origin_headers(headers: &mut HeaderMap, from: &Url, to: &Url) {
     if !same_origin(from, to) {
-        headers.remove(AUTHORIZATION);
-        headers.remove(COOKIE);
-        headers.remove(PROXY_AUTHORIZATION);
+        strip_credentials(headers);
     }
     if from.scheme().eq_ignore_ascii_case("https") && to.scheme().eq_ignore_ascii_case("http") {
         headers.remove(REFERER);

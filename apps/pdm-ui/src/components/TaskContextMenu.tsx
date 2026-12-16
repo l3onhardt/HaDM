@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
-import type { Row } from '../types/ipc';
+import { needsSourceRefresh, type Row } from '../types/ipc';
 
 interface TaskContextMenuProps {
   row: Row;
@@ -68,7 +68,7 @@ export function TaskContextMenu({
     ? t('pause')
     : row.status === 'canceled'
       ? t('newDownload')
-      : row.error?.code === 'AUTH_EXPIRED'
+      : needsSourceRefresh(row)
         ? t('refresh')
         : failed
           ? t('retry')

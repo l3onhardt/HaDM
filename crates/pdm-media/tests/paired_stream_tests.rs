@@ -892,3 +892,77 @@ async fn e2e_googlevideo_403_with_browser_origin_retries_sanitized_and_succeeds(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn paired_signature_refresh_reuses_only_digest_checked_ranges() {
+    struct Expiring(PairedMockTransport);
+    impl HttpTransport for Expiring {
+        fn execute(&self, req: HttpRequest) -> Op<'_, HttpResponse> {
+            if self.0.requests().len() == 3 {
+                return Box::pin(async {
+                    Err(Fault::new("AUTH_EXPIRED", "expired", false).with_upstream_status(410))
+                });
+            }
+            self.0.execute(req)
+        }
+    }
+    let dir = make_temp_dir("paired-signature");
+    let output = dir.join("video.bin");
+    let cfg = PairedDownloadConfig {
+        task_id: [53; 16],
+        epoch: 1,
+        scratch_root: dir.join(".pdm-staging"),
+        output_path: output.clone(),
+        destination_hint: output.clone(),
+        headers: HeaderMap::new(),
+        concurrency: 1,
+        chunk_bytes: 16384,
+        faststart: false,
+        ffmpeg_override: None,
+        mux_timeout: DEFAULT_MUX_TIMEOUT,
+    };
+    let payload = vec![0x41; 65536];
+    let mut spec = PairedMediaSpec {
+        video_headers: Default::default(),
+        audio_headers: Default::default(),
+        video_backup_urls: vec![],
+        audio_backup_urls: vec![],
+        video_url: "https://cdn.example/clip.bin?sig=old".into(),
+        audio_url: None,
+        manifest_format: Some(MediaManifestFormat::Paired),
+        video_size: Some(65536),
+        audio_size: None,
+        container_hint: Some("original".into()),
+    };
+    let old = PairedMockTransport::new();
+    old.insert(&spec.video_url, payload.clone(), "application/octet-stream");
+    let failure = download_and_mux_paired(
+        &spec,
+        &cfg,
+        Arc::new(Expiring(old)),
+        Arc::new(RecordingHost::new()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.upstream_status, Some(410));
+    let cache = staging_dir_for_task(&cfg.scratch_root, cfg.task_id).join("paired-v2");
+    let track = std::fs::read_dir(cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let first = track.join("chunk_000000_0_16383.part");
+    assert!(first.exists());
+    std::fs::write(first, vec![0x22; 16384]).unwrap();
+    spec.video_url = "https://cdn.example/clip.bin?sig=renewed".into();
+    let new = Arc::new(PairedMockTransport::new());
+    new.insert(&spec.video_url, payload.clone(), "application/octet-stream");
+    let result = download_and_mux_paired(&spec, &cfg, new.clone(), Arc::new(RecordingHost::new()))
+        .await
+        .unwrap();
+    assert_eq!(result.exit, Exit::Completed);
+    assert_eq!(new.requests().len(), 2);
+    assert_eq!(std::fs::read(output).unwrap(), payload);
+    std::fs::remove_dir_all(dir).unwrap();
+}

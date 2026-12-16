@@ -542,11 +542,12 @@
   .setting-row + .setting-row { border-top: 1px solid var(--pdm-separator); }
   .browser-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(150px,100%),1fr)); gap: 8px; margin-bottom: 14px; }
   .form-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(190px,100%),1fr)); gap: 12px; }
-  .fields :is(input:not([type="checkbox"]), select) {
+  .fields :is(input:not([type="checkbox"]), textarea, select) {
     min-width: 0; max-width: 100%; height: 34px; padding-inline: 9px;
     background: var(--pdm-surface-control); border: 1px solid var(--pdm-border-strong); border-radius: 8px; font-size: 13.5px;
   }
-  .fields label:not(.setting-row) > :is(input, select), #link { display: block; width: 100%; margin-top: 4px; }
+  .fields textarea#link { height: auto; min-height: 34px; padding-block: 6px; line-height: 20px; resize: vertical; }
+  .fields label:not(.setting-row) > :is(input:not([type="checkbox"]), select), #link { display: block; width: 100%; margin-top: 4px; }
   .fields .setting-row > select { width: min(212px,100%); }
   .fields .setting-row > input[type="number"] { width: 88px; }
   .fields input[role="switch"] { appearance: none; width: 36px; height: 21px; border-radius: 12px; padding: 3px; background: var(--pdm-fg-tertiary); cursor: pointer; }

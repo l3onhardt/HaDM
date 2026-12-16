@@ -73,6 +73,7 @@ async fn named_pipe_acl_lock_rest_idempotency_and_tristate_patch() {
 
     // 5. Create task with idempotency replay & conflict
     let create_req = CreateTaskRequest {
+        chunk_sha256: vec![],
         source: WireSource::Http {
             url: "https://cdn.example.com/archive.zip?sig=secret".to_string(),
             method: Some(WireHttpMethod::Get),
@@ -260,6 +261,7 @@ async fn events_ws_mock_engine_completion_and_native_ws_handoff() {
     let row = ui_client
         .create_task(
             &CreateTaskRequest {
+                chunk_sha256: vec![],
                 source: WireSource::Http {
                     url: "mock://cdn.local/test.iso".to_string(),
                     method: None,

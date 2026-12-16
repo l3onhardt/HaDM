@@ -12,6 +12,7 @@ part-io = ["crc32c", "blake3", "hmac", "sha2", "infer", "mime_guess", "tokio/rt"
 
 [dependencies]
 pdm-core.workspace = true
+tracing.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
@@ -30,3 +31,6 @@ zeroize = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
