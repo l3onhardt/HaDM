@@ -4,6 +4,7 @@
 //    HLS/DASH media tracks, 429 rate-limited retry, 60-sample sparkline, and full REST/WS contracts.
 
 import type {
+  AppUpdateStatus,
   BrowserIntegrationStatus,
   Tool, ToolsStatus, MediaResolution, StartMediaResolutionRequest, CreateResolvedDownloadRequest,
   CreateMediaPayload,
@@ -34,6 +35,10 @@ export interface DaemonClient {
   getMediaResolution(id: string): Promise<MediaResolution>;
   cancelMediaResolution(id: string): Promise<MediaResolution>;
   createResolvedDownload(payload: CreateResolvedDownloadRequest): Promise<Row>;
+  getUpdateStatus(): Promise<AppUpdateStatus>;
+  checkForUpdates(): Promise<AppUpdateStatus>;
+  downloadUpdate(): Promise<AppUpdateStatus>;
+  installUpdate(): Promise<AppUpdateStatus>;
   getToolsStatus(): Promise<ToolsStatus>;
   installTool(tool: string, rollback?: boolean): Promise<ToolsStatus>;
   getThumbnailDataUrl(id: string): Promise<string>;
@@ -137,6 +142,7 @@ class MockDaemonClient implements DaemonClient {
   private inspectedId: string | null = null;
   private settingsRev = 1;
   private settings: Settings = {
+    auto_check_updates: true,
     locale: 'zh-CN',
     clipboard_mode: 'smart',
     media_preferences: { quality_preset: 'smart', max_height: null, prefer_hdr: false, prefer_fps60: true, default_container: 'original', auto_download_preferred: false },
@@ -201,6 +207,40 @@ class MockDaemonClient implements DaemonClient {
       '<path fill="#7bc4d8" d="M0 123H320V180H0Z"/><path fill="#174461" d="M0 102L115 127L31 138L180 180H0ZM320 115L238 139L320 150Z"/></svg>';
     return 'data:image/svg+xml;base64,' + btoa(poster);
   }
+  private update: AppUpdateStatus = {
+    state: 'idle', current_version: '1.1.2', downloaded_bytes: 0, install_mode: 'portable', auto_check: true,
+  };
+  private publishUpdate(patch: Partial<AppUpdateStatus>) {
+    this.update = { ...this.update, ...patch };
+    this.emit({ type: 'update.status', payload: this.update });
+    return this.update;
+  }
+  async getUpdateStatus() { return this.update; }
+  async checkForUpdates() {
+    this.publishUpdate({ state: 'checking', downloaded_bytes: 0 });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    return this.publishUpdate({
+      state: 'available', latest_version: '1.2.0', release_name: 'HaDM v1.2.0', checked_at_ms: Date.now(),
+      release_notes: 'HaDM v1.2.0\nHTTP/3 · BitTorrent · WebSocket',
+      release_url: 'https://github.com/l3onhardt/HaDM/releases/tag/v1.2.0',
+      asset_name: 'HaDM-v1.2.0-win64.zip', asset_size: 24000000, total_bytes: 24000000, sha256: 'ab'.repeat(32),
+    });
+  }
+  async downloadUpdate() {
+    if (this.update.state !== 'available') throw new Error('UPDATE_NOT_AVAILABLE');
+    let tick = 0;
+    const timer = setInterval(() => {
+      tick++;
+      this.publishUpdate({ state: tick === 10 ? 'ready' : 'downloading', downloaded_bytes: tick * 2400000 });
+      if (tick === 10) clearInterval(timer);
+    }, 160);
+    return this.publishUpdate({ state: 'downloading' });
+  }
+  async installUpdate() {
+    if (this.update.state !== 'ready') throw new Error('UPDATE_NOT_AVAILABLE');
+    return this.publishUpdate({ state: 'installing' });
+  }
+
   async getToolsStatus() { return this.tools; }
   async installTool(tool: string, rollback = false) {
     await new Promise(resolve => window.setTimeout(resolve, 600));
@@ -922,10 +962,11 @@ class MockDaemonClient implements DaemonClient {
   async getHealth(): Promise<Health> {
     return {
       api: 1,
-      version: '1.1.0',
+      version: '1.1.2',
       boot_id: '0195a001-boot-7000-8000-000000000001',
       state: 'ready',
       capabilities: [
+        'update.status',
         'http',
         'https',
         'http2',
@@ -1322,6 +1363,7 @@ class MockDaemonClient implements DaemonClient {
 
   async patchSettings(patch: Partial<Settings>): Promise<SettingsView> {
     this.settings = { ...this.settings, ...patch };
+    if (patch.auto_check_updates != null) this.publishUpdate({ auto_check: patch.auto_check_updates });
     if (patch.launch_at_startup != null) {
       this.browserStatus = { ...this.browserStatus, launch_at_startup: patch.launch_at_startup };
     }
@@ -1444,6 +1486,26 @@ class TauriDaemonClient implements DaemonClient {
   async createResolvedDownload(payload: CreateResolvedDownloadRequest): Promise<Row> {
     if (await this.isExplicitMock()) return this.mockClient!.createResolvedDownload(payload);
     return this.invokeCmd<Row>('daemon_create_resolved_download', { payload });
+  }
+
+  async getUpdateStatus(): Promise<AppUpdateStatus> {
+    if (await this.isExplicitMock()) return this.mockClient!.getUpdateStatus();
+    return this.invokeCmd<AppUpdateStatus>('daemon_update_status');
+  }
+
+  async checkForUpdates(): Promise<AppUpdateStatus> {
+    if (await this.isExplicitMock()) return this.mockClient!.checkForUpdates();
+    return this.invokeCmd<AppUpdateStatus>('daemon_update_check');
+  }
+
+  async downloadUpdate(): Promise<AppUpdateStatus> {
+    if (await this.isExplicitMock()) return this.mockClient!.downloadUpdate();
+    return this.invokeCmd<AppUpdateStatus>('daemon_update_download');
+  }
+
+  async installUpdate(): Promise<AppUpdateStatus> {
+    if (await this.isExplicitMock()) return this.mockClient!.installUpdate();
+    return this.invokeCmd<AppUpdateStatus>('daemon_update_install');
   }
 
   async getToolsStatus(): Promise<ToolsStatus> {

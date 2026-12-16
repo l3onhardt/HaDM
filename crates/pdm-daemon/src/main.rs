@@ -112,6 +112,14 @@ async fn main() -> anyhow::Result<()> {
         "pdm-daemon ready"
     );
 
+    if std::env::var("PDM_DISABLE_AUTO_UPDATE_CHECK").as_deref() != Ok("1") {
+        let app = daemon.app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            app.check_on_startup().await;
+        });
+    }
+
     let (tray_tx, mut tray_rx) = mpsc::channel::<TrayAction>(16);
     let mut tray_handle = if !no_tray {
         match TrayHandle::spawn(tray_tx) {
@@ -186,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // Brief grace window so HTTP 202 shutdown response flushes before tearing down pipe pool
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    daemon.shutdown(explicit_quit).await;
+    let updating = daemon.app.update_status().state == pdm_ipc::UpdateState::Installing;
+    daemon.shutdown(explicit_quit && !updating).await;
     Ok(())
 }

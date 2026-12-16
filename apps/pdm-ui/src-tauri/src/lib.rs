@@ -665,6 +665,10 @@ pub fn run() {
             daemon_get_media_resolution,
             daemon_cancel_media_resolution,
             daemon_create_resolved_download,
+            daemon_update_status,
+            daemon_update_check,
+            daemon_update_download,
+            daemon_update_install,
             daemon_get_tools_status,
             daemon_install_tool,
             daemon_get_thumbnail_data_url,
@@ -753,4 +757,24 @@ async fn daemon_get_thumbnail_data_url(id: String) -> Result<Value, String> {
         None,
     )
     .await
+}
+
+#[tauri::command]
+async fn daemon_update_status() -> Result<Value, String> {
+    pipe_client::request_json("GET", "/api/v1/update/status", None, false, None).await
+}
+
+#[tauri::command]
+async fn daemon_update_check() -> Result<Value, String> {
+    pipe_client::request_json("POST", "/api/v1/update/check", Some(&serde_json::json!({})), false, None).await
+}
+
+#[tauri::command]
+async fn daemon_update_download() -> Result<Value, String> {
+    pipe_client::request_json("POST", "/api/v1/update/download", Some(&serde_json::json!({})), false, None).await
+}
+
+#[tauri::command]
+async fn daemon_update_install() -> Result<Value, String> {
+    pipe_client::request_json("POST", "/api/v1/update/install", Some(&serde_json::json!({})), true, None).await
 }

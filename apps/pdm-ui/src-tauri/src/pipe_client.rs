@@ -482,6 +482,7 @@ async fn request_json_with_runtime(
     head.push_str("\r\n");
 
     let timeout = match path {
+        "/api/v1/update/check" | "/api/v1/update/install" => Duration::from_secs(120),
         "/api/v1/tools/install" => Duration::from_secs(540),
         "/api/v1/probe" | "/api/v1/tasks" | "/api/v1/tools/status" => Duration::from_secs(60),
         _ => HTTP_IO_TIMEOUT,

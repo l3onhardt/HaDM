@@ -79,6 +79,8 @@ pub enum WsEventPayload {
     MediaResolveUpdated(crate::MediaResolution),
     #[serde(rename = "tools.updated")]
     ToolsUpdated(crate::ToolsStatus),
+    #[serde(rename = "update.status")]
+    UpdateStatus(crate::AppUpdateStatus),
     #[serde(rename = "snapshot")]
     Snapshot(SnapshotPayload),
     #[serde(rename = "task.created")]

@@ -383,7 +383,29 @@ export interface BrowserIntegrationStatus {
   browsers: BrowserEntry[];
 }
 
+export type UpdateState = 'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'ready' | 'installing' | 'error';
+export type UpdateInstallMode = 'installer' | 'portable';
+export interface AppUpdateStatus {
+  state: UpdateState;
+  current_version: string;
+  latest_version?: string;
+  release_name?: string;
+  release_notes?: string;
+  release_url?: string;
+  published_at?: string;
+  asset_name?: string;
+  asset_size?: number;
+  downloaded_bytes: number;
+  total_bytes?: number;
+  sha256?: string;
+  install_mode: UpdateInstallMode;
+  auto_check: boolean;
+  checked_at_ms?: number;
+  error?: ApiError;
+}
+
 export interface Settings {
+  auto_check_updates?: boolean;
   locale: Locale;
   clipboard_mode: 'off' | 'smart' | 'background';
   media_preferences: MediaPreferences;
@@ -438,6 +460,7 @@ export interface CreateMediaPayload {
 }
 
 export type WsEvent =
+  | { type: 'update.status'; payload: AppUpdateStatus }
   | { type: 'media.resolve.updated'; payload: MediaResolution }
   | { type: 'tools.updated'; payload: ToolsStatus }
   | { type: 'extension.status'; payload: ExtensionStatus }

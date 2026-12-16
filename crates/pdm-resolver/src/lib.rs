@@ -8,6 +8,7 @@ pub mod providers {
 pub mod process;
 pub mod router;
 pub mod tools;
+pub mod updater;
 use pdm_ipc::WireError;
 pub type Result<T> = std::result::Result<T, WireError>;
 pub fn error(code: &str) -> WireError {

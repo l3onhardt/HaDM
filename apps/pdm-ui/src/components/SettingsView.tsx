@@ -7,6 +7,7 @@ import { daemonClient } from '../lib/daemonClient';
 import { BrowserHealthCard } from './BrowserHealthCard';
 import { EngineHealthCard } from './EngineHealthCard';
 import { DirectoryField } from './DirectoryField';
+import { UpdateProgress } from './UpdateBanner';
 import hadmIcon from '../assets/hadm-icon.png';
 
 const tools: [Tool, keyof ToolPaths][] = [
@@ -148,17 +149,55 @@ export function SettingsView({ store }: { store: PdmStore }) {
         <Toggle label={t('startupLaunch')} value={settings.launch_at_startup ?? false} change={launch_at_startup => patch({ launch_at_startup })} />
         <Toggle label={t('closeToTray')} value={settings.close_to_tray} change={close_to_tray => patch({ close_to_tray })} />
       </section>
-      <section className="panel flex items-center gap-4">
-        <img src={hadmIcon} alt={t('brandShort')} className="size-12 shrink-0 object-contain" />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-baseline gap-2">
-            <h2 className="text-title2">{t('brandShort')}</h2>
-            <span className="text-meta font-medium text-fg-secondary">{t('brandFull')}</span>
-            <span className="text-meta text-fg-tertiary">v1.1.0</span>
-          </div>
-          <p className="mt-0.5 text-meta text-fg-secondary">{t('brandTagline')}</p>
-        </div>
-      </section>
+      <AboutUpdates store={store} settings={settings} />
     </div>
   </div>;
+}
+
+function AboutUpdates({ store, settings }: { store: PdmStore; settings: Settings }) {
+  const { t, errorText } = useI18n();
+  const { updateStatus: status, updatePending } = store;
+  const state = status?.state ?? 'idle';
+  const version = status?.latest_version ?? '';
+  const disabled = updatePending || ['checking', 'downloading', 'installing'].includes(state);
+  const action = state === 'ready' ? store.installUpdate : state === 'available' ? store.downloadUpdate : store.checkForUpdates;
+  const label = state === 'ready' ? (updatePending ? t('updatePreparing') : t('updateInstallVersion', { version }))
+    : state === 'available' ? t('updateDownloadVersion', { version }) : t('updateCheck');
+  function description() {
+    switch (state) {
+      case 'idle': return t('updateIdle');
+      case 'checking': return t('updateChecking');
+      case 'up_to_date': return t('updateLatest');
+      case 'available': return t('updateAvailable', { version });
+      case 'downloading': return t('updateDownloading');
+      case 'ready': return t('updateReady', { version });
+      case 'installing': return t('updateInstalling');
+      case 'error': return errorText(status?.error, t('updateCheckFailed'));
+    }
+  }
+  return <section id="about" className="panel">
+    <h2>{t('updateAbout')}</h2>
+    <div className="my-3 flex flex-wrap items-center gap-3">
+      <img src={hadmIcon} alt="" className="size-12 shrink-0 object-contain" />
+      <div className="min-w-48 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <strong title={t('brandFull')}>{t('brandShort')} v{status?.current_version ?? '1.1.2'}</strong>
+          {status && <span className="rounded-full bg-accent-tint px-2 py-0.5 text-meta text-accent-text">
+            {t(status.install_mode === 'installer' ? 'updateInstaller' : 'updatePortable')}
+          </span>}
+        </div>
+        <p role="status" className={state === 'error' ? 'mt-1 text-meta text-danger-text' : 'mt-1 text-meta text-fg-secondary'}>{description()}</p>
+      </div>
+      <button className="btn primary" disabled={disabled} onClick={action}>{disabled && !updatePending ? description() : label}</button>
+    </div>
+    {state === 'downloading' && status && <UpdateProgress status={status} />}
+    <Toggle label={t('updateAuto')} value={settings.auto_check_updates ?? true}
+      change={auto_check_updates => store.updateSettings({ auto_check_updates })} />
+    {status?.release_notes && <details key={version} className="hairline-t py-2">
+      <summary className="cursor-pointer font-medium">{t('updateNotes')}</summary>
+      <div className="scroll-quiet mt-2 max-h-44 overflow-y-auto text-meta whitespace-pre-wrap text-fg-secondary [overflow-wrap:anywhere]">{status.release_notes}</div>
+    </details>}
+    {status?.release_url?.startsWith('https://github.com/') &&
+      <a className="link text-meta" href={status.release_url} target="_blank" rel="noopener noreferrer">{t('updateLink')} ↗</a>}
+  </section>;
 }

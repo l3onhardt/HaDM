@@ -3,6 +3,7 @@ import { extractLinks } from './lib/media';
 import { FirstRunGuide } from './components/FirstRunGuide';
 import { SetupDialog } from './components/SetupDialog';
 import { FeedbackDialog } from './components/FeedbackDialog';
+import { UpdateBanner } from './components/UpdateBanner';
 import { ClipboardBanner } from './components/ClipboardBanner';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePdmStore } from './store/usePdmStore';
@@ -248,7 +249,7 @@ export function App() {
           <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-tl-3xl border-t border-l border-separator bg-canvas">
             <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
               <div className="workspace flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                {store.daemonOffline && <div role="alert" className="flex shrink-0 items-center justify-between bg-warning-tint px-4 py-2 text-warning-text">
+                {store.daemonOffline && store.updateStatus?.state !== 'installing' && <div role="alert" className="flex shrink-0 items-center justify-between bg-warning-tint px-4 py-2 text-warning-text">
                   {t('offline')}<button className="btn" onClick={store.reconnectDaemon}>{t('reconnect')}</button>
                 </div>}
                 {!settings && <FilterBar store={store} />}
@@ -279,6 +280,7 @@ export function App() {
                   </div>
                 )}
                 <div className="scroll-quiet max-h-[34%] shrink-0 overflow-y-auto" hidden={settings}>
+                  <UpdateBanner store={store} />
                   <ClipboardBanner store={store} />
                   <FirstRunGuide store={store} paste={paste} />
                 </div>

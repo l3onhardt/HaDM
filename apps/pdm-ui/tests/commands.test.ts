@@ -14,6 +14,10 @@ it('passes the Rust command names and exact camelCase arguments with snake_case 
     await client.getMediaResolution('session');
     await client.cancelMediaResolution('session');
     await client.createResolvedDownload(download);
+    await client.getUpdateStatus();
+    await client.checkForUpdates();
+    await client.downloadUpdate();
+    await client.installUpdate();
     await client.getToolsStatus();
     await client.installTool('yt-dlp');
     await client.getThumbnailDataUrl('cover');
@@ -28,6 +32,8 @@ it('passes the Rust command names and exact camelCase arguments with snake_case 
       ['is_mock_mode', {}], ['pick_directory', { initialDir: 'D:/' }], ['pick_executable', { tool: 'ffmpeg' }],
       ['daemon_start_media_resolution', { payload: start }], ['daemon_get_media_resolution', { id: 'session' }],
       ['daemon_cancel_media_resolution', { id: 'session' }], ['daemon_create_resolved_download', { payload: download }],
+      ['daemon_update_status', {}], ['daemon_update_check', {}],
+      ['daemon_update_download', {}], ['daemon_update_install', {}],
       ['daemon_get_tools_status', {}], ['daemon_install_tool', { tool: 'yt-dlp', rollback: false }],
       ['daemon_get_thumbnail_data_url', { id: 'cover' }], ['daemon_patch_settings', { patch: { locale: 'en-US' }, rev: 4 }],
       ['daemon_probe', { url, torrentBase64: null, headers }],

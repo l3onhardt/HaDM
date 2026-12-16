@@ -172,6 +172,10 @@ pub fn build_router(ctx: ApiContext) -> Router {
         )
         .route("/api/v1/media/downloads", post(download))
         .route("/api/v1/media/thumbnails/{id}", get(thumbnail))
+        .route("/api/v1/update/status", get(update_status))
+        .route("/api/v1/update/check", post(update_check))
+        .route("/api/v1/update/download", post(update_download))
+        .route("/api/v1/update/install", post(update_install))
         .route("/api/v1/tools/status", get(tool_status))
         .route("/api/v1/tools/install", post(install_tool))
         .route("/api/v1/tasks", get(get_tasks).post(post_task))
@@ -1101,6 +1105,47 @@ async fn install_tool(
                 status: 422,
                 error: Box::new(e),
             },
+        ),
+    }
+}
+
+async fn update_status(State(ctx): State<ApiContext>, headers: HeaderMap) -> Response {
+    let id = request_id_from(&headers);
+    if let Err(e) = ctx.require_ui_or_cli(&headers) {
+        return json_err(&id, e);
+    }
+    json_ok(StatusCode::OK, &id, &ctx.app.update_status())
+}
+
+async fn update_check(State(ctx): State<ApiContext>, headers: HeaderMap) -> Response {
+    update_action(ctx, headers, crate::update::Action::Check).await
+}
+
+async fn update_download(State(ctx): State<ApiContext>, headers: HeaderMap) -> Response {
+    update_action(ctx, headers, crate::update::Action::Download).await
+}
+
+async fn update_install(State(ctx): State<ApiContext>, headers: HeaderMap) -> Response {
+    update_action(ctx, headers, crate::update::Action::Install).await
+}
+
+async fn update_action(ctx: ApiContext, headers: HeaderMap, action: crate::update::Action) -> Response {
+    let id = request_id_from(&headers);
+    if let Err(e) = ctx.require_ui_or_cli(&headers) {
+        return json_err(&id, e);
+    }
+    if matches!(action, crate::update::Action::Install)
+        && let Err(e) = parse_idempotency_key(&headers)
+    {
+        return json_err(&id, e);
+    }
+    // An IPC disconnect must not cancel an in-flight check or a committed install.
+    match tokio::spawn(async move { ctx.app.run_update(action).await }).await {
+        Ok(Ok(status)) => json_ok(StatusCode::OK, &id, &status),
+        Ok(Err(e)) => json_err(&id, e),
+        Err(_) => json_err(
+            &id,
+            ApiError::new(500, "UPDATE_APPLY_FAILED", "Update task failed", true),
         ),
     }
 }

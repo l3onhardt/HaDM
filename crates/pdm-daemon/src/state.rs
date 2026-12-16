@@ -280,6 +280,7 @@ impl Default for ListTasksQuery {
 
 /// Durable SQLite + DPAPI backed daemon state + bounded live telemetry + event broadcaster.
 pub struct DaemonApp {
+    pub(crate) updates: crate::update::UpdateManager,
     pub(crate) queue_changed: tokio::sync::Notify,
     boot_id: String,
     db: Mutex<DbRepository>,
@@ -316,6 +317,7 @@ impl DaemonApp {
         if repo.get_settings()?.is_none() {
             let defaults = SettingsConfig {
                 default_dir: default_dir.to_string_lossy().into_owned(),
+                auto_check_updates: true,
                 strict_http_resume: false,
                 max_tasks: 4,
                 max_connections: 8,
@@ -363,6 +365,7 @@ impl DaemonApp {
 
         Ok(Arc::new(Self {
             boot_id,
+            updates: Default::default(),
             db: Mutex::new(repo),
             queue_changed: Default::default(),
             rt: RwLock::new(rt),
@@ -599,6 +602,7 @@ impl DaemonApp {
             .and_then(|r| serde_json::from_str(&r.value_json).ok())
             .unwrap_or_else(|| SettingsConfig {
                 default_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                auto_check_updates: true,
                 strict_http_resume: false,
                 max_tasks: 4,
                 max_connections: 8,
@@ -2365,6 +2369,9 @@ impl DaemonApp {
                 next.ffmpeg_path = v.ffmpeg_path.clone();
                 next.tool_paths = v;
             }
+            if let Some(auto) = patch.auto_check_updates {
+                next.auto_check_updates = auto;
+            }
             if let Some(ls) = patch.launch_at_startup {
                 next.launch_at_startup = ls;
             }
@@ -2385,6 +2392,9 @@ impl DaemonApp {
             catalog_rev,
             payload: WsEventPayload::SettingsUpdated { rev },
         });
+        if patch.auto_check_updates.is_some() {
+            self.update_preference(next.auto_check_updates);
+        }
         self.notify_global_limit();
         self.queue_changed.notify_one();
         Ok(SettingsView { rev, value: next })

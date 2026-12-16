@@ -8,6 +8,7 @@ pub mod rules_engine;
 pub mod state;
 pub mod supervisor;
 pub mod tray;
+mod update;
 pub mod ws;
 
 use std::fs::File;
@@ -268,6 +269,7 @@ impl RunningDaemon {
             "media.resolve".to_string(),
             "media.downloads".to_string(),
             "media.thumbnails".to_string(),
+            "update.status".to_string(),
             "tools.status".to_string(),
             "tools.install".to_string(),
             "media.mux.fmp4".to_string(),
@@ -279,13 +281,14 @@ impl RunningDaemon {
             "browser.auto_integration".to_string(),
         ];
 
-        let app = DaemonApp::open(
+        let mut app = DaemonApp::open(
             cfg.db_path.as_deref(),
             cfg.default_download_dir,
             capabilities,
         )
         .map_err(|e| io::Error::other(format!("failed to open SQLite state db: {e}")))?;
 
+        Arc::get_mut(&mut app).unwrap().updates.base = cfg.runtime_dir.join("updates");
         let supervisor = TransferSupervisor::new(
             app.clone(),
             pool.endpoint.clone(),

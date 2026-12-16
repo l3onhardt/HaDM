@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AppUpdateStatus,
   BrowserIntegrationStatus,
   ToolsStatus,
   Health,
@@ -15,7 +16,7 @@ import type {
   TaskDetail,
 } from '../types/ipc';
 import { ACTIVE_STATUSES, needsSourceRefresh } from '../types/ipc';
-import { daemonClient } from '../lib/daemonClient';
+import { daemonClient, isTauriRuntime } from '../lib/daemonClient';
 import { getI18n, knownErrorCode } from '../i18n';
 import { ResolutionSession } from '../lib/media';
 import { liveLayer } from '../lib/liveLayer';
@@ -185,7 +186,43 @@ export function usePdmStore() {
     } catch (error) { report(error); }
     finally { setInstalling(''); }
   };
-  const openSettings = (section: 'browsers' | 'engines' | 'paths') => {
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const restarting = updateStatus?.state === 'installing';
+  const [updatePending, setUpdatePending] = useState(false);
+  const updateSeq = useRef(0);
+  const previousUpdate = useRef<AppUpdateStatus | null>(null);
+  useEffect(() => {
+    // Background checks stay quiet. Surface failed downloads even when the banner disappears.
+    if (updateStatus?.state === 'error' && updateStatus.error &&
+        ['available', 'downloading', 'ready'].includes(previousUpdate.current?.state ?? '')) {
+      report(updateStatus.error);
+    }
+    previousUpdate.current = updateStatus;
+  }, [updateStatus, report]);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState(() => sessionStorage.getItem('pdm.dismissedUpdateVersion'));
+  const dismissUpdate = () => {
+    if (!updateStatus?.latest_version) return;
+    sessionStorage.setItem('pdm.dismissedUpdateVersion', updateStatus.latest_version);
+    setDismissedUpdateVersion(updateStatus.latest_version);
+  };
+  const runUpdate = async (action: 'checkForUpdates' | 'downloadUpdate' | 'installUpdate') => {
+    if (updatePending) return;
+    setUpdatePending(true);
+    const seq = ++updateSeq.current;
+    try {
+      const status = await daemonClient[action]();
+      // A cached download can already be ready by the time the POST returns.
+      if (seq === updateSeq.current || status.state !== 'downloading') setUpdateStatus(status);
+      if (action === 'installUpdate' && status.state === 'installing') {
+        showToast(t('updateInstalling'));
+        if (isTauriRuntime()) window.setTimeout(() => {
+          void import('@tauri-apps/api/core').then(({ invoke }) => invoke('exit_ui_process')).catch(report);
+        }, 350);
+      }
+    } catch (error) { report(error); }
+    finally { setUpdatePending(false); }
+  };
+  const openSettings = (section: 'browsers' | 'engines' | 'paths' | 'about') => {
     if (nav === 'settings' && section === settingsSection) {
       document.getElementById(section)?.scrollIntoView({ block: 'start' });
     }
@@ -279,10 +316,18 @@ export function usePdmStore() {
         setHealth(h);
         setDaemonOffline(false);
 
+        let initialSnapshot = true;
         unsub = daemonClient.subscribe((ev) => {
           if (!alive) return;
           switch (ev.type) {
             case 'snapshot': {
+              if (initialSnapshot) {
+                initialSnapshot = false;
+                const seq = ++updateSeq.current;
+                void daemonClient.getUpdateStatus().catch(() => null).then(status => {
+                  if (alive && seq === updateSeq.current) setUpdateStatus(status);
+                });
+              }
               retryCount.current = 0;
               acceptRows(ev.payload.rows);
               if (ev.payload.stats) setStats(ev.payload.stats);
@@ -379,6 +424,10 @@ export function usePdmStore() {
             case 'media.resolve.updated':
               session.update(ev.payload);
               break;
+            case 'update.status':
+              updateSeq.current++;
+              setUpdateStatus(ev.payload);
+              break;
             case 'tools.updated':
               toolsSeq.current++;
               setTools(ev.payload);
@@ -427,16 +476,16 @@ export function usePdmStore() {
 
   // Automatic background reconnect if daemon is still booting or restarted
   useEffect(() => {
-    if (!daemonOffline) return;
+    if (!daemonOffline || restarting) return;
     const timer = window.setTimeout(() => {
       setConnectSeq((n) => n + 1);
     }, Math.min(15_000, 500 * 2 ** Math.min(5, retryCount.current++)));
     return () => clearTimeout(timer);
-  }, [daemonOffline, connectSeq]);
+  }, [daemonOffline, connectSeq, restarting]);
 
   // Periodic live RSS / health heartbeat every 10s while connected
   useEffect(() => {
-    if (daemonOffline || !health) return;
+    if (daemonOffline || !health || restarting) return;
     let alive = true;
     const id = window.setInterval(async () => {
       try {
@@ -453,7 +502,7 @@ export function usePdmStore() {
       alive = false;
       clearInterval(id);
     };
-  }, [daemonOffline, health?.boot_id]);
+  }, [daemonOffline, health?.boot_id, restarting]);
 
   const inspectedRev = inspectedId ? rowsMap.get(inspectedId)?.rev : undefined;
   // Load Inspector detail whenever inspectedId or inspectorOpen changes
@@ -837,6 +886,10 @@ export function usePdmStore() {
     droppedTorrent,
     openNewDownload,
     downloadCreated, downloadsCreated, session, tools, refreshTools, installing, installTools,
+    updateStatus, updatePending, dismissedUpdateVersion, dismissUpdate,
+    checkForUpdates: () => runUpdate('checkForUpdates'),
+    downloadUpdate: () => runUpdate('downloadUpdate'),
+    installUpdate: () => runUpdate('installUpdate'),
     openSettings, settingsSection, report, lastError,
     toast,
     showToast,

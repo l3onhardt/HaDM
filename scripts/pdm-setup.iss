@@ -77,6 +77,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 [Run]
 Filename: "{app}\{#MyDaemonExeName}"; Parameters: "--register-browsers"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--view setup"; Description: "{cm:StartApp}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{app}\pdm-cli.exe"; Parameters: "shutdown"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "ShutdownPdmDaemon"; Check: OwnsProtocol

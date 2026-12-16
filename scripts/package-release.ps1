@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Assembles the portable Windows x64 哈DM (哈基米 Download Manager) v1.1.0 release directory (including signed CRX3,
+    Assembles the portable Windows x64 哈DM (哈基米 Download Manager) v1.1.2 release directory (including signed CRX3,
     localized MV3 extension, one-click Install-PDM.bat, and optional Inno Setup EXE) and ZIP archive.
     By default runs in clean isolated staging without stopping live PDM processes unless -ForceStop is passed.
 .EXAMPLE
@@ -9,7 +9,7 @@
     powershell -ExecutionPolicy Bypass -File E:\PDM\scripts\package-release.ps1 -DeployAndRegister -ForceStop
 #>
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.1.0',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.1.2',
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$InstallerOnly,
     [switch]$DeployAndRegister,
@@ -306,6 +306,8 @@ Write-Host "[完成] 已清理 哈DM 浏览器原生通信与扩展注册信息�
         Remove-Item -LiteralPath $ZipPath -Force
     }
     Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal -Force
+    $ZipHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath "$ZipPath.sha256" -Value "$ZipHash  $BundleName.zip" -Encoding ascii
 
     # 9b. Deploy staged bundle into $BundleDir (NEVER force-stop running instances unless -ForceStop is passed)
     if ($ForceStop) {

@@ -9,6 +9,7 @@ const client = vi.hoisted(() => ({
   getHealth: vi.fn(async () => ({ state: 'ready', boot_id: 'test' })),
   getStats: vi.fn(async () => ({ at_ms: 100, down_Bps: 42 })),
   getSettings: vi.fn(async () => null),
+  getUpdateStatus: vi.fn(async () => null),
   getBrowserStatus: vi.fn(async () => null),
   listTasks: vi.fn<() => Promise<Row[]>>(),
   subscribe: vi.fn<(handler: (ev: WsEvent) => void) => () => void>(() => () => {}),
@@ -35,6 +36,7 @@ it('keeps one subscription through 20 identical snapshots and ignores old WS and
       await act(async () => emit({ type: 'snapshot', payload: { rows: [{ ...task }], boot_id: 'test', stats: null } }));
     }
     expect(client.updateSubscription).toHaveBeenCalledTimes(1);
+    expect(client.getUpdateStatus).toHaveBeenCalledTimes(1);
     expect(store.rowsMap).toBe(initial);
     expect(store.globalHistory).toEqual([{ at_ms: 100, speed_Bps: 42 }]);
     const fresh = { ...task, rev: 6 };
