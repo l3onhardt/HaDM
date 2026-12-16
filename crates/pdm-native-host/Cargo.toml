@@ -1,0 +1,14 @@
+[package]
+name = "pdm-native-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Intentionally zero-Tokio, zero-SQLite, zero-TLS for <500 KiB compact binary & <5ms warm start.
+[dependencies]
+pdm-ipc = { workspace = true, features = ["wire", "sync-client"] }
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

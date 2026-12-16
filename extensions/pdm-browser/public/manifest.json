@@ -1,0 +1,96 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_extensionName__",
+  "short_name": "哈DM",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr2oDZZEn9Y3NLIlGqe9TERD58dnf17kpKRdC1qF1VGN0WqGXEL3i/NOfyeSeNKfxx5olTk4D/1DW4ni8tGiScoUxP0/6jIXF/MlmB5rAd1giUsixUIe5VzF7sQmI6vm+dlt7tcoxPySGv06xUNOxT3qatKjUAnoNnQfbifwLcJGZA60sngBuHd6vJ3997S0jRc9oXIYM3pjVYtsw4lfYLvMgHp3WADi7klLtXaScXNES1EvIgmDbrLTIzvK4COjNmBD16vprObDKrMH5+GIzjAE5twAvisIB4iVPnZlghDDfBcjss/VZ9nCYcSMsOClh/tyQQBVn0McAt/E+MJ7oMwIDAQAB",
+  "description": "__MSG_extensionDescription__",
+  "minimum_chrome_version": "120",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "__MSG_extensionName__",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "main-world.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "world": "ISOLATED",
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_origin_as_fallback": true
+    }
+  ],
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "nativeMessaging",
+    "contextMenus",
+    "storage",
+    "tabs",
+    "scripting",
+    "activeTab",
+    "cookies",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "__MSG_openPopup__"
+    },
+    "open-media-picker": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "__MSG_openPicker__"
+    },
+    "toggle-site-interception": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "__MSG_toggleSite__"
+    },
+    "send-best-quality": {
+      "description": "__MSG_sendBest__"
+    }
+  },
+  "options_page": "welcome.html",
+  "default_locale": "zh_CN"
+}

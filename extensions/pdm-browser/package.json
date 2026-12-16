@@ -1,0 +1,25 @@
+{
+  "name": "pdm-browser-extension",
+  "license": "MIT",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "哈DM (哈基米 Download Manager) Chromium MV3 browser extension (media sniffer & crash-safe download interception)",
+  "scripts": {
+    "build": "node scripts/build.mjs && node scripts/pack-crx3.mjs --if-key-present",
+    "build:watch": "node scripts/build.mjs --watch",
+    "pack:crx": "node scripts/pack-crx3.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.1.33",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}

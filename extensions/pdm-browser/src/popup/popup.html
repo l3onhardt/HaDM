@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>哈DM</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div id="app" class="popup">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <img src="icons/icon48.png" alt="哈DM" width="24" height="24" />
+        </span>
+        <span class="brand-name" data-i18n="brandShort">哈DM</span>
+        <button id="status-pill" type="button" class="status-pill" aria-live="polite">
+          <span class="status-dot"></span>
+          <span id="status-text">正在连接</span>
+        </button>
+      </div>
+      <div class="header-actions">
+        <button id="status-cta" type="button" class="cta-btn" hidden></button>
+        <div class="pause-wrap">
+          <button id="pause-trigger" type="button" class="icon-btn" aria-haspopup="menu" aria-expanded="false">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+              <path d="M8 2.5v4.5M4.8 4.4a5 5 0 1 0 6.4 0" />
+            </svg>
+          </button>
+          <div id="pause-menu" class="pause-menu" role="menu" hidden></div>
+        </div>
+      </div>
+    </header>
+
+    <div id="pause-banner" class="pause-banner" hidden>
+      <span id="pause-banner-text"></span>
+      <button id="pause-resume-btn" type="button" class="link-btn" data-i18n="resume"></button>
+    </div>
+
+    <main class="content">
+      <div id="notice" role="status" hidden></div>
+      <section class="section">
+        <div class="section-head">
+          <span id="page-count" class="section-title" data-i18n="onPage"></span>
+          <div class="segmented" role="tablist">
+            <button id="filter-all" type="button" role="tab" aria-selected="true" class="seg-btn active" data-i18n="all"></button>
+            <button id="filter-audio" type="button" role="tab" aria-selected="false" class="seg-btn" data-i18n="audio"></button>
+          </div>
+        </div>
+        <div id="media-list" class="media-list"></div>
+      </section>
+
+      <section id="sent-section" class="section" hidden>
+        <button id="sent-toggle" type="button" class="section-head collapsible" aria-expanded="true">
+          <span id="sent-count" class="section-title" data-i18n="tasks"></span>
+          <span class="chevron" id="sent-chevron">⌄</span>
+        </button>
+        <div id="sent-list" class="card sent-list"></div>
+      </section>
+
+      <section id="site-controls" class="section card toggles" hidden>
+        <label class="toggle-row">
+          <span id="toggle-pill-label" data-i18n="sitePill"></span>
+          <input id="toggle-pill" type="checkbox" class="switch" />
+        </label>
+        <div class="divider"></div>
+        <label class="toggle-row">
+          <span id="toggle-intercept-label" data-i18n="intercept"></span>
+          <input id="toggle-intercept" type="checkbox" class="switch" />
+        </label>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <button id="settings-btn" type="button" class="footer-btn" data-i18n="settings"></button>
+      <button id="open-pdm-btn" type="button" class="footer-btn accent" data-i18n="open"></button>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

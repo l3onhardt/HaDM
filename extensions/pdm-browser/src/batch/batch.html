@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title data-i18n="batch">哈DM</title>
+  <link rel="stylesheet" href="batch.css" />
+</head>
+<body>
+  <div class="batch">
+    <header class="toolbar">
+      <h1 data-i18n="batch">批量下载链接</h1>
+      <input id="search" type="search" placeholder="按文件名或网址筛选" autocomplete="off" />
+    </header>
+
+    <div id="chips" class="chips" role="group"></div>
+
+    <div class="table-wrap">
+      <div id="link-list" class="link-list" role="listbox" aria-multiselectable="true"></div>
+    </div>
+
+    <footer class="footer">
+      <div class="footer-left">
+        <button id="select-all" type="button" class="btn" data-i18n="select"></button>
+        <button id="select-none" type="button" class="btn" data-i18n="clear"></button>
+        <span id="summary" class="summary"></span>
+      </div>
+      <div class="footer-right">
+        <button id="cancel-btn" type="button" class="btn" data-i18n="cancel"></button>
+        <button id="submit-btn" type="button" class="btn primary" disabled data-i18n="download"></button>
+      </div>
+    </footer>
+  </div>
+  <script src="batch.js"></script>
+</body>
+</html>

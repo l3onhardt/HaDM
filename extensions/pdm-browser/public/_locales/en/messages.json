@@ -1,0 +1,20 @@
+{
+  "extensionName": {
+    "message": "HaDM — Hakimi Download Manager"
+  },
+  "extensionDescription": {
+    "message": "Capture downloads, choose video quality and follow HaDM (Hakimi Download Manager) progress in real time."
+  },
+  "openPopup": {
+    "message": "Open HaDM popup"
+  },
+  "openPicker": {
+    "message": "Show quality options for the current video"
+  },
+  "toggleSite": {
+    "message": "Pause or resume capture on this site"
+  },
+  "sendBest": {
+    "message": "Download the current video at your preferred quality"
+  }
+}

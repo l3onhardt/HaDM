@@ -1,0 +1,23 @@
+[package]
+name = "pdm-resolver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pdm-net.workspace = true
+pdm-ipc = { workspace = true, features = ["wire"] }
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "fs", "time", "macros", "sync", "rt"] }
+tokio-util.workspace = true
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

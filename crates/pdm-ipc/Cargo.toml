@@ -1,0 +1,38 @@
+[package]
+name = "pdm-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["wire"]
+wire = []
+sync-client = ["wire"]
+async-client = ["wire", "bytes", "tokio/rt", "tokio/net", "tokio/io-util", "tokio/time", "hyper", "hyper-util", "http-body-util", "http", "tokio-tungstenite", "futures-util"]
+server = ["wire", "tokio/rt", "tokio/net", "tokio/io-util", "tokio/sync", "tokio/time", "hyper", "hyper-util", "http-body-util", "http", "axum", "tower", "futures-util", "subtle", "sha2", "hex", "base64", "getrandom"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+# Optional async/HTTP/WS/auth deps gated by feature flags (never linked into pdm-native-host!)
+axum = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

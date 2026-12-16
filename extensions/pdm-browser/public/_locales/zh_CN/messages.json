@@ -1,0 +1,20 @@
+{
+  "extensionName": {
+    "message": "哈DM — 哈基米 Download Manager"
+  },
+  "extensionDescription": {
+    "message": "接管浏览器下载，选择视频画质并实时查看 哈DM（哈基米 Download Manager）下载进度。"
+  },
+  "openPopup": {
+    "message": "打开 哈DM 扩展面板"
+  },
+  "openPicker": {
+    "message": "选择当前视频的下载画质"
+  },
+  "toggleSite": {
+    "message": "暂停或恢复此站点的下载接管"
+  },
+  "sendBest": {
+    "message": "按偏好画质下载当前视频"
+  }
+}

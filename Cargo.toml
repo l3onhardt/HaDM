@@ -1,0 +1,141 @@
+[workspace]
+resolver = "3"
+
+members = [
+    "crates/pdm-core",
+    "crates/pdm-storage",
+    "crates/pdm-net",
+    "crates/pdm-media",
+    "crates/pdm-resolver",
+    "crates/pdm-torrent",
+    "crates/pdm-ipc",
+    "crates/pdm-daemon",
+    "crates/pdm-transfer",
+    "crates/pdm-cli",
+    "crates/pdm-native-host",
+]
+
+exclude = [
+    "apps/pdm-ui/src-tauri",
+]
+
+default-members = [
+    "crates/pdm-daemon",
+    "crates/pdm-transfer",
+    "crates/pdm-cli",
+    "crates/pdm-native-host",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+pdm-core = { path = "crates/pdm-core" }
+pdm-ipc = { path = "crates/pdm-ipc", default-features = false }
+pdm-storage = { path = "crates/pdm-storage", default-features = false }
+pdm-net = { path = "crates/pdm-net" }
+pdm-resolver = { path = "crates/pdm-resolver" }
+pdm-media = { path = "crates/pdm-media" }
+pdm-torrent = { path = "crates/pdm-torrent" }
+
+# Serialization & core utilities
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+bytes = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+url = { version = "2", features = ["serde"] }
+http = "1"
+base64 = "0.22"
+hex = "0.4"
+getrandom = "0.3"
+rand = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive"] }
+unicode-normalization = "0.1"
+percent-encoding = "2"
+idna = "1"
+httpdate = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Crypto, integrity & file-type sniffing
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+blake3 = "1"
+crc32c = "0.6"
+aes = "0.8"
+cbc = "0.1"
+cipher = "0.4"
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
+infer = "0.16"
+mime_guess = "2"
+
+# Async, HTTP, WebSocket & IPC
+tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+futures-util = "0.3"
+hyper = { version = "1", features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "client", "service"] }
+http-body-util = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.26"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls-native-roots", "stream", "socks"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "platform-verifier", "log"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+
+# Storage & media parsing
+rusqlite = { version = "0.34", features = ["bundled"] }
+quick-xml = { version = "0.37", features = ["serialize"] }
+m3u8-rs = "6"
+
+# Windows native Win32 APIs (zero kernel drivers, zero global hooks)
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 8
+strip = "symbols"
+
+[profile.compact]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

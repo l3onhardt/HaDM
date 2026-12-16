@@ -1,0 +1,30 @@
+[package]
+name = "pdm-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+httpdate.workspace = true
+pdm-core.workspace = true
+percent-encoding.workspace = true
+quinn.workspace = true
+rand.workspace = true
+hyper-util = { workspace = true, features = ["client-proxy-system"] }
+reqwest.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }

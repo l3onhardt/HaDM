@@ -1,0 +1,29 @@
+[package]
+name = "pdm-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+bytes.workspace = true
+cbc.workspace = true
+cipher.workspace = true
+hex.workspace = true
+http.workspace = true
+m3u8-rs.workspace = true
+pdm-core.workspace = true
+pdm-net.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

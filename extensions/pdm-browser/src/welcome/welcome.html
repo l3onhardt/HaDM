@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title data-i18n="welcome">哈DM</title>
+  <link rel="stylesheet" href="welcome.css" />
+</head>
+<body>
+  <main class="shell">
+    <section class="card">
+      <div class="hero">
+        <div class="mark" aria-hidden="true">
+          <img src="icons/icon128.png" alt="哈DM" width="56" height="56" />
+        </div>
+        <h1 data-i18n="welcome">欢迎使用 哈DM</h1>
+        <p class="brand-sub" data-i18n="brandFull">哈基米 Download Manager</p>
+        <p id="status" class="subtitle" aria-live="polite"></p>
+      </div>
+      <div class="diag-list">
+        <div class="diag-row"><span class="diag-icon" id="dot"></span><code id="meta"></code></div>
+        <p class="diag-hint" id="hint"></p>
+        <div class="diag-actions">
+          <button id="launch" class="btn primary" data-i18n="launch"></button>
+          <button id="check" class="btn" data-i18n="check"></button>
+          <button id="copy" class="btn ghost" data-i18n="copy"></button>
+        </div>
+      </div>
+      <h2 data-i18n="settings"></h2>
+      <div class="prefs" id="prefs"></div>
+      <footer class="tips">
+        <p data-i18n="tips"></p>
+        <div class="tip-links">
+          <button class="link-btn" id="shortcuts" data-i18n="shortcuts"></button> ·
+          <button class="link-btn" id="private" data-i18n="private"></button>
+        </div>
+      </footer>
+    </section>
+  </main>
+  <script src="welcome.js"></script>
+</body>
+</html>
