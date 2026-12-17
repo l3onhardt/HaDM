@@ -81,6 +81,8 @@ it('dismisses just this version across remounts and keeps settings accessible', 
   await act(async () => root.render(<Harness key="again" />));
   expect(container.querySelector('.banner')).toBeNull();
   expect(about().textContent).toContain('下载 v2.0.0');
+  emit({ ...status, state: 'ready' });
+  expect(container.querySelector('.banner')).toBeTruthy();
   emit({ ...status, latest_version: '2.0.1' });
   expect(container.querySelector('.banner')).toBeTruthy();
   const patch = vi.spyOn(daemonClient, 'patchSettings');
@@ -120,4 +122,24 @@ it('waits for the install response before exiting Tauri and suppresses daemon re
   expect(invoke.mock.calls.map(args => args[0])).toEqual(['exit_ui_process']);
   await advance(1000);
   expect(health).not.toHaveBeenCalled();
+});
+
+it('guides browser setup when clipboard and browser launch are unavailable', async () => {
+  const card = container.querySelector('#browsers')!;
+  await click('Edge');
+  expect(card.textContent).toContain('edge://extensions/');
+  await click('打开并复制路径');
+  expect(card.textContent).toContain('手动复制');
+  expect(card.textContent).toContain('ggajagfongigbcheckdcldgcbbffgenc');
+  vi.spyOn(daemonClient, 'repairBrowserIntegration').mockResolvedValueOnce(null);
+  await click('修复通信组件');
+  expect(card.textContent).toContain('未能注册');
+  const status = await daemonClient.getBrowserStatus();
+  vi.spyOn(daemonClient, 'getBrowserStatus').mockResolvedValueOnce({
+    ...status!, browsers: status!.browsers.map(b => ({ ...b, live_connected: b.id === 'edge' })),
+  });
+  await click('重新检测');
+  expect(card.textContent).toContain('Edge · 已连接');
+  expect(card.textContent).toContain('刷新已打开的网页');
+  expect(card.textContent).not.toContain('未能注册');
 });

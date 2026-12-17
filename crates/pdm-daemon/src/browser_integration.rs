@@ -6,10 +6,11 @@
 //!   Chromium `Preferences` / `Secure Preferences`.
 //! - HKCU `NativeMessagingHosts\com.pdm.native_host` for Chrome, Edge, Brave, Vivaldi, Opera,
 //!   and Chromium.
-//! - HKCU External Extensions sideload keys pointing to sibling `pdm-browser.crx` (best-effort).
 //! - HKCU `Software\Classes\pdm` custom URI protocol (`pdm://launch`,
 //!   `pdm://repair-browser-integration`, `pdm://add?...`).
 //! - HKCU `Software\Microsoft\Windows\CurrentVersion\Run\PDM` synced with `launch_at_startup`.
+//!
+//! Users load the extension in their browser. Only retire this installation's legacy CRX entries.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -22,8 +23,6 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 
 /// Deterministic PDM MV3 Chrome/Edge Extension ID (derived from embedded SPKI public key).
 pub const FIXED_EXTENSION_ID: &str = "ggajagfongigbcheckdcldgcbbffgenc";
-/// Packaged MV3 extension version matching `extensions/pdm-browser/public/manifest.json`.
-pub const EXTENSION_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Native messaging host identifier matching `com.pdm.native_host`.
 pub const NATIVE_HOST_NAME: &str = "com.pdm.native_host";
 
@@ -686,9 +685,7 @@ pub fn inspect_status(launch_at_startup: bool) -> BrowserIntegrationStatus {
         }
         let native_host_registered = win_reg::get_hkcu_sz(spec.native_host_subkey, None)
             .is_some_and(|v| v.eq_ignore_ascii_case(&manifest_str) && manifest_path.is_file());
-        let extension_registered = win_reg::get_hkcu_sz(spec.extension_subkey, Some("path"))
-            .is_some_and(|p| Path::new(&p).is_file())
-            || ids.contains(FIXED_EXTENSION_ID);
+        let extension_registered = ids.contains(FIXED_EXTENSION_ID);
 
         browsers.push(BrowserEntry {
             id: spec.id.to_string(),
@@ -729,6 +726,20 @@ pub fn unregister_browsers() -> io::Result<()> {
     unregister_installation(&exe, &native_manifest_path())
 }
 
+// Windows browsers can disable externally registered local CRXs. Match the old
+// sibling path even when an upgrade no longer ships the file.
+fn retire_legacy_crx(key: &str, exe: &Path) -> io::Result<()> {
+    let crx = exe.with_file_name("pdm-browser.crx");
+    if win_reg::get_hkcu_sz(key, Some("path"))
+        .is_some_and(|path| path.eq_ignore_ascii_case(&crx.to_string_lossy()))
+        && win_reg::get_hkcu_sz(key, Some("update_url")).is_none()
+    {
+        win_reg::delete_hkcu_value(key, "version")?;
+        win_reg::delete_hkcu_value(key, "path")?;
+    }
+    Ok(())
+}
+
 fn unregister_installation(exe: &Path, manifest: &Path) -> io::Result<()> {
     let matches = |key: &str, name: Option<&str>, expected: &str| {
         win_reg::get_hkcu_sz(key, name).is_some_and(|v| v.eq_ignore_ascii_case(expected))
@@ -743,7 +754,6 @@ fn unregister_installation(exe: &Path, manifest: &Path) -> io::Result<()> {
         win_reg::delete_hkcu_value(PROTOCOL_SUBKEY, "")?;
     }
     let host = exe.with_file_name("pdm-native-host.exe");
-    let crx = exe.with_file_name("pdm-browser.crx");
     let owns_manifest = fs::read(manifest).ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .is_some_and(|json| json["path"].as_str().is_some_and(|path| {
@@ -753,10 +763,7 @@ fn unregister_installation(exe: &Path, manifest: &Path) -> io::Result<()> {
         if owns_manifest && matches(browser.native_host_subkey, None, &manifest.to_string_lossy()) {
             win_reg::delete_hkcu_value(browser.native_host_subkey, "")?;
         }
-        if matches(browser.extension_subkey, Some("path"), &crx.to_string_lossy()) {
-            win_reg::delete_hkcu_value(browser.extension_subkey, "version")?;
-            win_reg::delete_hkcu_value(browser.extension_subkey, "path")?;
-        }
+        retire_legacy_crx(browser.extension_subkey, exe)?;
     }
     if owns_manifest {
         fs::remove_file(manifest)?;
@@ -765,7 +772,7 @@ fn unregister_installation(exe: &Path, manifest: &Path) -> io::Result<()> {
 }
 
 /// Performs complete idempotent HKCU registration (NativeMessaging manifest + all 6 browser
-/// keys + best-effort CRX sideload keys + `pdm://` protocol).
+/// keys + `pdm://` protocol).
 pub fn repair_browsers() -> BrowserIntegrationStatus {
     repair_with_host(locate_native_host_exe())
 }
@@ -795,7 +802,7 @@ fn repair_with_host(host: Option<PathBuf>) -> BrowserIntegrationStatus {
         false
     };
 
-    let crx_path = locate_crx_file();
+    let exe = std::env::current_exe().ok();
 
     for spec in BROWSERS {
         if manifest_ready
@@ -803,10 +810,10 @@ fn repair_with_host(host: Option<PathBuf>) -> BrowserIntegrationStatus {
         {
             tracing::debug!(browser = spec.id, error = %e, "HKCU NativeMessaging registration skipped");
         }
-        if let Some(ref crx) = crx_path {
-            let crx_str = crx.to_string_lossy();
-            let _ = win_reg::set_hkcu_sz(spec.extension_subkey, Some("path"), &crx_str);
-            let _ = win_reg::set_hkcu_sz(spec.extension_subkey, Some("version"), EXTENSION_VERSION);
+        if let Some(ref exe) = exe
+            && let Err(e) = retire_legacy_crx(spec.extension_subkey, exe)
+        {
+            tracing::warn!(browser = spec.id, error = %e, "failed to retire legacy CRX registration");
         }
     }
 
@@ -819,6 +826,31 @@ fn repair_with_host(host: Option<PathBuf>) -> BrowserIntegrationStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_retires_only_our_legacy_crx_and_does_not_reinstall_it() {
+        let own = BROWSERS[0].extension_subkey;
+        let other = BROWSERS[1].extension_subkey;
+        let store = BROWSERS[2].extension_subkey;
+        let crx = std::env::current_exe().unwrap().with_file_name("pdm-browser.crx");
+        for key in [own, store] {
+            win_reg::set_hkcu_sz(key, Some("path"), &crx.to_string_lossy()).unwrap();
+            win_reg::set_hkcu_sz(key, Some("version"), "1.0.0").unwrap();
+        }
+        win_reg::set_hkcu_sz(store, Some("update_url"), "https://example.org/update").unwrap();
+        win_reg::set_hkcu_sz(other, Some("path"), "other/pdm-browser.crx").unwrap();
+        for _ in 0..2 {
+            repair_with_host(None);
+            for key in [own, BROWSERS[3].extension_subkey] {
+                assert!(win_reg::get_hkcu_sz(key, Some("path")).is_none());
+                assert!(win_reg::get_hkcu_sz(key, Some("version")).is_none());
+            }
+            assert_eq!(win_reg::get_hkcu_sz(other, Some("path")).as_deref(), Some("other/pdm-browser.crx"));
+            assert_eq!(win_reg::get_hkcu_sz(store, Some("version")).as_deref(), Some("1.0.0"));
+            assert!(win_reg::get_hkcu_sz(store, Some("path")).is_some());
+            assert!(win_reg::get_hkcu_sz(PROTOCOL_CMD_SUBKEY, None).is_some());
+        }
+    }
 
     #[test]
     fn uninstall_respects_other_installations() {

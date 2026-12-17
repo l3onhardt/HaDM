@@ -41,8 +41,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 zhcn.Desktop=创建桌面快捷方式
 english.Desktop=Create a desktop shortcut
-zhcn.StartApp=启动哈DM 并连接浏览器
-english.StartApp=Launch HaDM and connect a browser
+zhcn.StartApp=启动哈DM
+english.StartApp=Launch HaDM
 zhcn.Connect=连接浏览器
 english.Connect=Connect browser
 zhcn.Runtime=正在安装 Microsoft Edge WebView2 运行时…
@@ -52,8 +52,8 @@ english.RuntimeError=Check your connection or install Microsoft Edge WebView2 Ru
 
 [Messages]
 zhcn.FinishedHeadingLabel=哈DM 已安装
-zhcn.FinishedLabel=浏览器扩展已随应用安装。首次使用时，在浏览器中加载并启用扩展，即可接管网页下载。%n%n遇到问题？打开侧栏的“问题反馈”，即可分享错误报告。
-english.FinishedLabel=The browser extension is included. Load and enable it in your browser to capture downloads.%n%nUse Feedback in the sidebar to share an error report.
+zhcn.FinishedLabel=如需接管网页下载，请在哈DM的“浏览器集成”中复制扩展路径，再到浏览器开启开发者模式，选择“加载已解压的扩展程序”。%n%n遇到问题？打开侧栏的“问题反馈”，即可分享错误报告。
+english.FinishedLabel=To capture downloads, copy the extension path in HaDM’s Browser integration page. In your browser, enable Developer mode and choose Load unpacked.%n%nUse Feedback in the sidebar to share an error report.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:Desktop}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -66,7 +66,6 @@ Source: "{#SourceBundleDir}\pdm-transfer.exe"; DestDir: "{app}"; Flags: ignoreve
 Source: "{#SourceBundleDir}\pdm-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceBundleDir}\pdm-native-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceBundleDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceBundleDir}\pdm-browser.crx"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceBundleDir}\browser-extension\*"; DestDir: "{app}\browser-extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

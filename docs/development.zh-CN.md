@@ -14,7 +14,7 @@ pwsh -File scripts/build-installer.ps1
 
 脚本先检查 Inno Setup 编译器压缩包和简体中文语言文件的 SHA-256，再验证微软 WebView2 引导程序签名。下载的工具缓存在 `target/` 中。两个前端各自使用 pnpm 锁文件，Rust 工作区和 Tauri 工程各自使用 Cargo 锁文件。
 
-完成后在 `dist/` 找到 `HaDM-1.0.0-Setup-x64.exe` 和 `.exe.sha256`。只需要准备打包工具时可加 `-PrepareToolsOnly`。构建脚本使用独立暂存目录，不会启动新安装程序。
+完成后在 `dist/` 找到 `HaDM-1.1.3-Setup-x64.exe` 和 `.exe.sha256`。只需要准备打包工具时可加 `-PrepareToolsOnly`。构建脚本使用独立暂存目录，不会启动新安装程序。
 
 ## 运行与调试
 
@@ -31,7 +31,7 @@ pnpm --dir apps/pdm-ui dev
 
 ### 扩展签名
 
-源码构建默认生成可加载的 MV3 目录。`public/manifest.json` 中的公钥决定扩展 ID。官方发行环境额外提供本地签名文件 `extensions/pdm-browser/keys/pdm-ext-dev.pem`，打包程序核对公钥与签名后生成 CRX3。公钥可随源码分发，私钥仅由发行者保管。测试会生成临时 RSA 密钥。
+发行包只包含可手动加载的 MV3 目录。扩展 ID 由 `public/manifest.json` 中的公钥决定。单独测试 CRX3 签名时可用 `pnpm --dir extensions/pdm-browser pack:crx`，私钥由发行者保管，常规构建无需私钥。
 
 独立发行的分支若使用自己的身份，需要同步更新扩展公钥、原生宿主允许的来源、注册脚本和固定 ID 测试。Windows EXE 的 Authenticode 签名是另一套流程。
 

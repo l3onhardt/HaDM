@@ -181,7 +181,7 @@ function AboutUpdates({ store, settings }: { store: PdmStore; settings: Settings
       <img src={hadmIcon} alt="" className="size-12 shrink-0 object-contain" />
       <div className="min-w-48 flex-1">
         <div className="flex flex-wrap items-center gap-2">
-          <strong title={t('brandFull')}>{t('brandShort')} v{status?.current_version ?? '1.1.2'}</strong>
+          <strong title={t('brandFull')}>{t('brandShort')} v{status?.current_version ?? '1.1.3'}</strong>
           {status && <span className="rounded-full bg-accent-tint px-2 py-0.5 text-meta text-accent-text">
             {t(status.install_mode === 'installer' ? 'updateInstaller' : 'updatePortable')}
           </span>}

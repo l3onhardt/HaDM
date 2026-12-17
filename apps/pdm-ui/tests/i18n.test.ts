@@ -17,6 +17,8 @@ describe('Desktop translations', () => {
   it('formats states, duration, bytes, errors and names in context', () => {
     const zh = createI18n();
     const en = createI18n('en-US');
+    expect(zh.errorText({ code: 'ORIGIN_REJECTED' })).toContain('内网');
+    expect(en.errorText('UPSTREAM_ERROR')).toContain('source');
     expect(zh.status('paused')).toBe('已暂停');
     expect(en.status('paused')).toBe('Paused');
     expect(zh.t('started', { file: '电影.mp4' })).toContain('电影.mp4');

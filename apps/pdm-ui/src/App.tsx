@@ -33,10 +33,10 @@ export function App() {
       const links = extractLinks(await navigator.clipboard.readText());
       if (links.length) store.openNewDownload(links.map(link => link.url).join('\n'));
       else store.showToast(t('invalidLink'), 'error');
-    } catch { store.showToast(t('clipFail'), 'error'); }
+    } catch { store.openNewDownload(); }
   }, [t, store.openNewDownload, store.showToast]);
   const [isMaximized, setIsMaximized] = useState(false);
-  const [setup, setSetup] = useState(false);
+  const [setup, setSetup] = useState(() => !isTauriRuntime() && new URLSearchParams(window.location.search).get('setup') === '1');
   const [feedback, setFeedback] = useState(false);
   const openFeedback = () => { store.dismissToast(); setFeedback(true); };
   const [contextMenu, setContextMenu] = useState<{ row: Row; x: number; y: number } | null>(null);
@@ -60,7 +60,7 @@ export function App() {
       const view = value('--view');
       const task = value('--task');
       if (view === 'setup') setSetup(true);
-      else if (view === 'settings') store.setNav('settings');
+      else if (view === 'settings') store.openSettings('browsers');
       else if (view === 'add') store.openNewDownload(task ?? null);
       else if (view === 'tasks' || task) {
         store.setNav('all');
@@ -291,7 +291,8 @@ export function App() {
                     onRemove={row => store.requestDelete([row], false)}
                     onContextMenu={(row, x, y) => setContextMenu({ row, x, y })}
                     onHoverChange={store.setListHover} onNewDownload={() => store.openNewDownload()}
-                    connect={connect} paste={paste} searching={!!store.search} />
+                    connect={connect} paste={paste} searching={!!store.search.trim()} connected={!!store.browserStatus?.live_connected}
+                    clearSearch={() => { store.setSearch(''); searchInputRef.current?.focus(); }} viewAll={() => store.setNav('all')} />
                 </>}
               </div>
               {!settings && <InspectorDrawer key={store.inspectedId} detail={store.detail?.task.id === store.inspectedId ? store.detail : null}
@@ -319,7 +320,7 @@ export function App() {
     {contextMenu && <TaskContextMenu row={contextMenu.row} x={contextMenu.x} y={contextMenu.y}
       onClose={() => setContextMenu(null)} onOpen={open} onTogglePause={store.togglePauseRow}
       onReveal={reveal} onCopyUrl={copyUrl} onInspect={store.openInspector} onDelete={store.requestDelete} />}
-    {setup && <SetupDialog store={store} onClose={() => setSetup(false)} />}
+    {setup && <SetupDialog store={store} onClose={() => { store.dismissGuide(); setSetup(false); }} />}
     {feedback && <FeedbackDialog store={store} onClose={() => setFeedback(false)} />}
     <ToastHost toast={store.toast} onDismiss={store.dismissToast} onFeedback={isTrayMode ? undefined : openFeedback} />
   </LocaleContext.Provider>;

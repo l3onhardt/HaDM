@@ -6,22 +6,26 @@ import { NATIVE_HOST_NAME } from '@/config/defaults';
 
 const el = (id: string) => document.getElementById(id)!;
 let connection: ConnectionState | undefined;
+let probing = false;
 function diagnostic() {
   const online = connection?.status === 'connected';
-  el('status').textContent = t(!connection || connection.status === 'connecting' ? 'connecting' : online ? 'connected' : 'offline');
-  el('meta').textContent = [NATIVE_HOST_NAME, connection?.daemonVersion, connection?.lastErrorCode].filter(Boolean).join(' · ');
+  el('status').textContent = t(probing || connection?.status === 'connecting' ? 'connecting' : online ? 'connected' : 'offline');
+  el('meta').textContent = ['HaDM ' + chrome.runtime.getManifest().version, connection?.daemonVersion && t('desktopVersion') + connection.daemonVersion, connection?.lastErrorCode].filter(Boolean).join(' · ');
   el('dot').textContent = online ? '✓' : '•';
   el('dot').classList.toggle('ok', online);
-  el('hint').textContent = !online && connection ? errorText(connection.lastErrorCode || 'DAEMON_UNREACHABLE') : '';
-  el('launch').hidden = online;
+  el('hint').textContent = online ? t('connectedHelp') : probing ? '' : errorText(connection?.lastErrorCode || 'DAEMON_UNREACHABLE');
+  el('launch').hidden = online || probing;
+  (el('check') as HTMLButtonElement).disabled = probing;
 }
 async function probe() {
+  if (probing) return;
+  probing = true;
   connection = undefined;
   diagnostic();
   const response = await chrome.runtime.sendMessage({ type: 'popup.probe_connection' }).catch(() => null);
+  probing = false;
   connection = response?.connection;
   diagnostic();
-  if (!connection) el('status').textContent = t('offlineHelp');
 }
 async function patch(patch: Partial<ExtensionSettings>) {
   const response = await chrome.runtime.sendMessage({ type: 'popup.update_settings', patch });
@@ -70,8 +74,11 @@ function render(settings: ExtensionSettings) {
 el('check').onclick = () => void probe();
 el('launch').onclick = () => { location.assign('pdm://launch'); setTimeout(probe, 1500); };
 el('copy').onclick = async () => {
-  await navigator.clipboard.writeText(JSON.stringify({ host: NATIVE_HOST_NAME, version: chrome.runtime.getManifest().version, connection }, null, 2));
-  el('copy').textContent = t('copied');
+  try {
+    await navigator.clipboard.writeText(JSON.stringify({ host: NATIVE_HOST_NAME, version: chrome.runtime.getManifest().version, connection }, null, 2));
+    el('copy').textContent = t('copied');
+    setTimeout(() => { el('copy').textContent = t('copy'); }, 2200);
+  } catch { el('hint').textContent = t('copyFailed'); }
 };
 el('shortcuts').onclick = () => void chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
 el('private').onclick = () => void chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });

@@ -76,6 +76,9 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   const [format, setFormat] = useState<MediaContainer>();
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<{ current: number; total: number }>();
+  const stop = useRef(false);
+  const [stopping, setStopping] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const seq = useRef(0);
@@ -83,6 +86,9 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   const batchLinks = useMemo(() => torrent ? [] : extractLinks(input), [input, torrent]);
   const [excluded, setExcluded] = useState(new Set<string>());
   const batch = batchLinks.length > 1;
+  const selectedLinks = batchLinks.filter(link => !excluded.has(link.url));
+  const mixedOrigins = batch && !!(cookie.trim() || referer.trim()) &&
+    new Set(selectedLinks.filter(l => l.kind === 'http' || l.kind === 'manifest').map(l => new URL(l.url).origin)).size > 1;
   const url = batchLinks.length === 1 ? batchLinks[0].url : normalizeLink(input);
   const kind = torrent ? 'torrent' : batch ? null : linkKind(url);
   const headers: HttpHeaders = {};
@@ -107,6 +113,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   function changeSource(value: string) {
     seq.current++;
     setExcluded(new Set());
+    setName(undefined);
     const nextLinks = extractLinks(value);
     const origins = new Set(batchLinks.map(link => new URL(link.url).origin));
     if (!nextLinks.length || nextLinks.some(link => !origins.has(new URL(link.url).origin))) {
@@ -131,8 +138,8 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   }
   function readTorrent(file?: File) {
     if (!file || busy) return;
-    changeSource('');
     if (!file.size || !/\.torrent$/i.test(file.name)) { setFailure(t('invalidTorrent')); return; }
+    changeSource('');
     const request = seq.current;
     setReading(true);
     const reader = new FileReader();
@@ -202,7 +209,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   const problem = current?.error ?? resolution?.error;
   const error = problem ? errorText(problem, t('resolveFailed')) : manifest?.is_live ? t('live') :
     media && !pending && !variant ? t('resolveFailed') : !batch && !kind && input.trim() ? t('invalidLink') : '';
-  const canSubmit = !busy && (batch ? batchLinks.some(link => !excluded.has(link.url))
+  const canSubmit = !busy && (batch ? selectedLinks.length > 0 && !mixedOrigins
     : !!kind && !!current && !pending && !error && (!media || !!variant));
 
   async function createBatchPage(page: string, start: boolean) {
@@ -229,8 +236,15 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   async function submitBatch(start: boolean, limits: { max_connections?: number; speed_limit_Bps: number | null }) {
     const created: Row[] = [];
     const failures: { index: number; reason: string }[] = [];
+    const remaining = new Set(selectedLinks.map(link => link.url));
+    stop.current = false;
+    setStopping(false);
+    let processed = 0;
     for (const [index, link] of batchLinks.entries()) {
+      if (stop.current || !dialog.current) break;
       if (excluded.has(link.url)) continue;
+      setProgress({ current: ++processed, total: selectedLinks.length });
+      const before = created.length;
       try {
         const { kind, url } = link;
         if (kind === 'page') {
@@ -253,14 +267,28 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
         created.push(await daemonClient.createTask({ source, start, directory: path.trim() || undefined, ...limits }));
       } catch (error) {
         failures.push({ index: index + 1, reason: errorText(error) });
+      } finally {
+        if (created.length > before) remaining.delete(link.url);
       }
     }
-    if (created.length) store.downloadsCreated(created, start);
-    if (failures.length) {
-      const summary = t('batchFailures', { ok: created.length, failed: failures.length, ...failures[0] });
-      if (created.length) store.showToast(summary, 'error');
-      else { setFailure(summary); setBusy(false); }
+    setProgress(undefined);
+    setStopping(false);
+    if (!remaining.size) {
+      store.downloadsCreated(created, start);
+      return;
     }
+    if (created.length) {
+      store.acceptRows(created);
+      // A remaining page may be probed immediately as a single link.
+      setCookie('');
+      setReferer('');
+      changeSource([...remaining].join('\n'));
+    }
+    const summary = failures.length ? t('batchFailures', { ok: created.length, failed: failures.length, ...failures[0] }) : '';
+    const next = processed < selectedLinks.length ? t('batchStopped', { count: created.length })
+      : created.length ? t('retryRemaining') : '';
+    setFailure([summary, next].filter(Boolean).join(' '));
+    setBusy(false);
   }
 
   async function submit(start: boolean) {
@@ -324,10 +352,11 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
           <textarea id="link" name="link" rows={batchLinks.length > 1 ? 3 : 1} spellCheck={false} autoComplete="off" placeholder={t('linkHint')} value={input} onChange={e => changeSource(e.target.value)} />
         </div>
         {batch && <BatchPreview links={batchLinks} excluded={excluded} setExcluded={setExcluded} />}
+        {mixedOrigins && <p role="alert" className="text-warning-text">{t('oneOrigin')}</p>}
         {pending && <p role="status" className="loading text-accent-text">{t(media ? 'resolving' : 'probing')}</p>}
         {(failure || error) && <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md bg-warning-tint p-3 text-warning-text">
           <span className="w-full break-words">{failure || error}</span>
-          {kind && <button className="btn" onClick={() => { setFailure(''); setAttempt(n => n + 1); }}>{t('retry')}</button>}
+          {kind && !pending && <button className="btn" onClick={() => { setFailure(''); setAttempt(n => n + 1); }}>{t('retry')}</button>}
           {media && <button className="link" onClick={onTools}>{t('installHint')}</button>}
         </div>}
         {media && title && <MediaPreview title={title} site={plan?.metadata.site_name || new URL(url).hostname}
@@ -354,8 +383,16 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
       </fieldset>
     </div>
     <footer className="hairline-t flex shrink-0 items-center justify-end gap-2 bg-grouped p-3">
-      <button type="button" className="btn" disabled={!canSubmit} onClick={() => submit(false)}>{t('later')}</button>
-      <button type="button" className="btn primary" disabled={!canSubmit} onClick={() => submit(true)}>{t(busy ? 'creating' : 'now')}</button>
+      {progress ? <>
+        <div className="mr-auto flex min-w-0 flex-1 flex-col gap-1" role="status">
+          <span className="text-meta">{stopping ? t('stoppingBatch') : t('batchProgress', progress)}</span>
+          <progress className="h-1.5 w-full accent-[var(--pdm-accent-fill)]" max={progress.total} value={progress.current - 1} />
+        </div>
+        <button type="button" className="btn" disabled={stopping} onClick={() => { stop.current = true; setStopping(true); }}>{t('stopBatch')}</button>
+      </> : <>
+        <button type="button" className="btn" disabled={!canSubmit} onClick={() => submit(false)}>{t('later')}</button>
+        <button type="button" className="btn primary" disabled={!canSubmit} onClick={() => submit(true)}>{t(busy ? 'creating' : 'now')}</button>
+      </>}
     </footer>
   </dialog>;
 }

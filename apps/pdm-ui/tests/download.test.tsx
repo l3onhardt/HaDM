@@ -229,8 +229,10 @@ it('keeps successes, cancels stalled resolutions and never submits a page as HTM
   expect(cancel).toHaveBeenCalledWith('slow');
   expect(create).toHaveBeenCalledOnce();
   expect(create.mock.calls[0][0].source).toMatchObject({ url: 'https://test.org/file.zip' });
-  expect(store.toast).toMatchObject({ kind: 'error', message: expect.stringContaining('失败 1') });
-  expect(store.newSheetOpen).toBe(false);
+  expect(container.querySelector('[role=alert]')?.textContent).toContain('失败 1');
+  expect(store.newSheetOpen).toBe(true);
+  expect(container.querySelector<HTMLTextAreaElement>('#link')?.value).toBe('https://youtu.be/a');
+  expect(store.rowsMap.has((await create.mock.results[0].value).id)).toBe(true);
 });
 
 async function inspectTorrent() {
@@ -351,4 +353,30 @@ it('loads a newly available magnet checklist once and stops requesting detail af
   expect(store.detail?.torrent?.files).toEqual(detail.torrent?.files);
   await advance(4000);
   expect(get).toHaveBeenCalledTimes(2);
+});
+
+it('retains only unfinished links when the user stops a batch', async () => {
+  const create = vi.spyOn(daemonClient, 'createTask');
+  act(() => store.openNewDownload('youtu.be/a\nhttps://test.org/b.zip\nhttps://test.org/c.zip'));
+  await act(async () => button().click());
+  expect(container.querySelector('progress')?.max).toBe(3);
+  await act(async () => container.querySelector<HTMLButtonElement>('footer button')!.click());
+  await advance(2000);
+  expect(container.querySelector<HTMLTextAreaElement>('#link')?.value).toBe('https://test.org/b.zip\nhttps://test.org/c.zip');
+  expect(create).not.toHaveBeenCalled();
+  await act(async () => button().click());
+  await advance(1000);
+  expect(container.querySelector('progress')).toBeNull();
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(store.newSheetOpen).toBe(false);
+});
+
+it('keeps custom credentials on one selected origin and blocks mixed origins', async () => {
+  act(() => store.openNewDownload('https://a.example/f\nhttps://b.example/g'));
+  input('[type=password]', 'id=one');
+  expect(button().disabled).toBe(true);
+  act(() => container.querySelectorAll<HTMLInputElement>('section input[type=checkbox]')[2].click());
+  expect(button().disabled).toBe(false);
+  input('#link', 'https://new.example/f');
+  expect(container.querySelector<HTMLInputElement>('[type=password]')?.value).toBe('');
 });

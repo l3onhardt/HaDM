@@ -35,7 +35,7 @@ pub struct DaemonConfig {
     pub default_download_dir: PathBuf,
     pub pipe_pool_size: usize,
     pub enable_tray: bool,
-    /// When `true`, runs HKCU auto browser integration (`NativeMessagingHosts`, `.crx`, `pdm://`,
+    /// When `true`, runs HKCU auto browser integration (`NativeMessagingHosts`, `pdm://`,
     /// `Run\PDM`) asynchronously after `runtime.json` is published. Keep `false` in unit/E2E tests.
     pub auto_register_browsers: bool,
     /// Optional idle exit timeout (seconds) for the on-demand `pdm-transfer.exe` worker.

@@ -165,7 +165,7 @@ class MockDaemonClient implements DaemonClient {
   };
   private browserStatus: BrowserIntegrationStatus = {
     fixed_extension_id: 'ggajagfongigbcheckdcldgcbbffgenc',
-    crx_present: true,
+    crx_present: false,
     native_host_present: true,
     protocol_registered: true,
     launch_at_startup: false,
@@ -208,7 +208,7 @@ class MockDaemonClient implements DaemonClient {
     return 'data:image/svg+xml;base64,' + btoa(poster);
   }
   private update: AppUpdateStatus = {
-    state: 'idle', current_version: '1.1.2', downloaded_bytes: 0, install_mode: 'portable', auto_check: true,
+    state: 'idle', current_version: '1.1.3', downloaded_bytes: 0, install_mode: 'portable', auto_check: true,
   };
   private publishUpdate(patch: Partial<AppUpdateStatus>) {
     this.update = { ...this.update, ...patch };
@@ -962,7 +962,7 @@ class MockDaemonClient implements DaemonClient {
   async getHealth(): Promise<Health> {
     return {
       api: 1,
-      version: '1.1.2',
+      version: '1.1.3',
       boot_id: '0195a001-boot-7000-8000-000000000001',
       state: 'ready',
       capabilities: [

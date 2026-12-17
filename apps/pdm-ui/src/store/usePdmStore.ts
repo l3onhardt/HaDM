@@ -158,6 +158,7 @@ export function usePdmStore() {
     const seq = ++browserSeq.current;
     const status = await daemonClient.getBrowserStatus().catch(() => null);
     if (seq === browserSeq.current) setBrowserStatus(status);
+    return status;
   }, []);
   const refreshTools = useCallback(async () => {
     const seq = ++toolsSeq.current;
@@ -810,7 +811,7 @@ export function usePdmStore() {
       if (!status) throw new Error();
       if (seq === browserSeq.current) setBrowserStatus(status);
       else await refreshBrowserStatus();
-      showToast(t('repaired'));
+      return status;
     } catch (error) { report(error); }
     finally { setBrowserRepairing(false); }
   };
@@ -885,7 +886,7 @@ export function usePdmStore() {
     newSheetInitialUrl,
     droppedTorrent,
     openNewDownload,
-    downloadCreated, downloadsCreated, session, tools, refreshTools, installing, installTools,
+    acceptRows, downloadCreated, downloadsCreated, session, tools, refreshTools, installing, installTools,
     updateStatus, updatePending, dismissedUpdateVersion, dismissUpdate,
     checkForUpdates: () => runUpdate('checkForUpdates'),
     downloadUpdate: () => runUpdate('downloadUpdate'),

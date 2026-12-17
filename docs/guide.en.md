@@ -7,12 +7,12 @@
 <a id="install"></a>
 ## Install and verify
 
-Download `HaDM-1.0.0-Setup-x64.exe` and the matching `.sha256` file from [v1.0.0](https://github.com/l3onhardt/HaDM/releases/tag/v1.0.0). GitHub’s Source code archives are for developers. Windows may display an unknown publisher prompt because this installer is unsigned.
+Download `HaDM-1.1.3-Setup-x64.exe` and the matching `.sha256` file from [v1.1.3](https://github.com/l3onhardt/HaDM/releases/tag/v1.1.3). GitHub’s Source code archives are for developers. Windows may display an unknown publisher prompt because this installer is unsigned.
 
 Open PowerShell in the folder containing both files. A result of `True` means the file matches the published digest. If you get `False`, download both files again and check that their versions match.
 
 ```powershell
-$file = 'HaDM-1.0.0-Setup-x64.exe'
+$file = 'HaDM-1.1.3-Setup-x64.exe'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw).Trim() -split '\s+')[0]
 (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $expected
 ```
@@ -26,12 +26,14 @@ Switch the desktop language under **设置 → 外观与语言 → 界面语言 
 
 ![Browser integration with a separate connection indicator for each browser](assets/connect-en.png)
 
-1. Choose **Browser integration** in the sidebar. Select **Open & copy path** under your browser. Expand **Other browsers** if necessary.
+1. Choose **Browser integration** in the sidebar. Choose a browser, then select **Open & copy path**. Expand **Other browsers** if necessary.
 2. If the page does not open, enter `chrome://extensions/` or `edge://extensions/` in the address bar.
 3. Enable **Developer mode**, choose **Load unpacked** and paste the copied path. Select the `browser-extension` folder containing `manifest.json`.
 4. Return to HaDM and click **Recheck**. **Connected** confirms a live handshake with the service. Refresh any tabs that were open before installation.
 
 Enable the extension in each browser profile you use. Keep the extension folder in place. If you previously loaded a portable copy, check the folder in the extension details. Load the new folder after moving HaDM.
+
+**An older extension is disabled with an unknown source or Chrome Web Store warning.** Verify that the disabled entry has ID `ggajagfongigbcheckdcldgcbbffgenc`. Removing it may clear extension preferences. Remove that entry and follow the steps above to load the `browser-extension` folder from a trusted installation. Avoid dragging in an old `.crx` file. If your organization blocks local extensions, paste links directly into HaDM.
 
 **Per-site controls**　Hold Alt while clicking a link to use your browser, or Shift + Alt to request capture by HaDM. The extension popup lets you pause capture or hide the player button on the current site. To filter multiple links on a page, open the batch action in the browser context menu.
 
@@ -52,6 +54,7 @@ Paste a video page URL, HLS playlist or DASH manifest. You can also start playba
 <a id="tasks"></a>
 ## Manage tasks and bandwidth
 
+- **Batch downloads**　Paste multiple links or a message into the search box and choose the links you want. Select **Stop after this item** to pause submission. After partial success, the input keeps only failed and unprocessed links. Review custom headers before retrying.
 - **Files**　Open the inspector to see speed history, segments and connections. Resume depends on server support for byte ranges and the source remaining the same. Set a global limit from the speed button or a task limit in the new download form.
 - **Torrents**　Paste a `magnet:?` link or drop a `.torrent` file onto the main window. Once metadata arrives, select files in the task inspector. Magnet lookup depends on reachable peers. BitTorrent exchanges data with peers and may upload pieces.
 - **Expired links**　Use **Refresh link** when offered and supply a fresh URL for the same resource. Separate video and audio sources may need two URLs. Create a new task if the source has changed.
@@ -80,7 +83,7 @@ If a shortcut conflicts with another extension, reassign it in the browser’s e
 | Symptom | Next step |
 | --- | --- |
 | Service offline | Click **Reconnect**. If that fails, quit from the tray, check that `pdm-daemon.exe` and `pdm-transfer.exe` are installed and relaunch. |
-| Extension offline or repair required | Open the browser profile where you loaded HaDM. Enable the extension, select **Repair integration**, then **Recheck**. |
+| Extension offline or repair required | Open the browser profile where you loaded HaDM. Enable the extension, expand connection help, select **Repair integration**, then **Recheck**. |
 | No video qualities | Refresh the tab and start playback. Check the site toggle, media tools and login state. Try pasting the page URL directly. |
 | Rate limited or HTTP 429 | Wait before retrying. Reduce default connections and concurrent tasks. |
 | Merge or write failure | Check free space, folder permissions, locked files and the status of FFmpeg and FFprobe. |
@@ -100,4 +103,4 @@ Choose **Preview full report**, then copy the report or save JSON to your Window
 <a id="remove"></a>
 ## Upgrade or uninstall
 
-Pause active downloads, quit from the tray and run the new installer over the existing folder. Reload the extension after its files change. To uninstall, remove HaDM from **Installed apps** in Windows and remove the unpacked extension from each browser profile. Downloads, task history, settings and optional tools under `%LOCALAPPDATA%\PDM` may remain.
+In versions with online updates, use **Settings → About & updates → Check for updates**. For manual upgrades, pause active downloads, quit from the tray and run the new installer over the existing folder. Reload the extension after its files change. To uninstall, remove HaDM from **Installed apps** in Windows and remove the unpacked extension from each browser profile. Downloads, task history, settings and optional tools under `%LOCALAPPDATA%\PDM` may remain.

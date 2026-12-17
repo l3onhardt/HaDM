@@ -4,7 +4,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import type { Row } from '../types/ipc';
 import type { Density, NavView } from '../store/usePdmStore';
 import { DownloadRow } from './DownloadRow';
-import { DownloadIcon, MagnetIcon, PlusIcon } from '../lib/icons';
+import { SearchIcon, CheckCircleIcon, DownloadIcon, MagnetIcon, PlusIcon } from '../lib/icons';
 
 interface DownloadListProps {
   ids: string[];
@@ -20,6 +20,9 @@ interface DownloadListProps {
   paste: () => void;
   connect: () => void;
   searching: boolean;
+  clearSearch: () => void;
+  viewAll: () => void;
+  connected: boolean;
   onReveal: (id: string) => void;
   onRemove: (row: Row) => void;
   onContextMenu?: (row: Row, x: number, y: number) => void;
@@ -37,7 +40,7 @@ export function DownloadList({
   onSelect,
   onInspect,
   onTogglePause,
-  onOpen, paste, connect, searching,
+  onOpen, paste, connect, searching, clearSearch, viewAll, connected,
   onReveal,
   onRemove,
   onContextMenu,
@@ -62,17 +65,25 @@ export function DownloadList({
   useEffect(() => onVisibleStart(start), [start, onVisibleStart]);
 
   if (ids.length === 0) {
-    const Icon = nav === 'torrents' ? MagnetIcon : DownloadIcon;
+    const Icon = searching ? SearchIcon : nav === 'failed' ? CheckCircleIcon : nav === 'torrents' ? MagnetIcon : DownloadIcon;
+    const title = searching ? 'noResults' : nav === 'active' ? 'emptyActive' : nav === 'failed' ? 'emptyFailed'
+      : nav === 'paused' ? 'emptyPaused' : nav === 'completed' ? 'emptyCompleted' : nav === 'all' ? 'empty' : 'emptyFiltered';
     return <div className="scroll-quiet flex min-h-0 flex-1 flex-col overflow-y-auto p-5 text-center">
       <div className="mx-auto my-auto max-w-[410px] py-5">
         <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-3xl bg-accent-tint text-accent-text"><Icon size={32} /></div>
-        <h2 className="text-title2">{t(searching ? 'noResults' : 'empty')}</h2>
-        <p className="mt-2 text-fg-secondary">{t('emptyHint')}</p>
-        <div className="my-4 flex flex-wrap justify-center gap-2">
-          <button className="btn primary" onClick={onNewDownload}><PlusIcon size={15} />{t('newDownload')}</button>
-          <button className="btn" onClick={paste}>{t('paste')}</button>
-        </div>
-        <button className="link" onClick={connect}>{t('connect')}</button>
+        <h2 className="text-title2">{t(title)}</h2>
+        {searching ? <>
+          <p className="mt-2 text-fg-secondary">{t('noResultsHint')}</p>
+          <button className="btn mt-4" onClick={clearSearch}>{t('clearSearch')}</button>
+        </> : <>
+          {nav === 'all' && <p className="mt-2 text-fg-secondary">{t('emptyHint')}</p>}
+          <div className="my-4 flex flex-wrap justify-center gap-2">
+            <button className="btn primary" onClick={onNewDownload}><PlusIcon size={15} />{t('newDownload')}</button>
+            <button className="btn" onClick={paste}>{t('paste')}</button>
+          </div>
+          {nav !== 'all' ? <button className="link" onClick={viewAll}>{t('viewAll')}</button>
+            : !connected && <button className="link" onClick={connect}>{t('connect')}</button>}
+        </>}
       </div>
     </div>;
   }

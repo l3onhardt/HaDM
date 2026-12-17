@@ -18,7 +18,7 @@ export function UpdateBanner({ store }: { store: PdmStore }) {
   const { t } = useI18n();
   const status = store.updateStatus;
   const version = status?.latest_version;
-  if (!status || !version || store.dismissedUpdateVersion === version ||
+  if (!status || !version || (status.state === 'available' && store.dismissedUpdateVersion === version) ||
       !['available', 'downloading', 'ready', 'installing'].includes(status.state)) return null;
   const Icon = status.state === 'ready' ? CheckCircleIcon : ArrowSyncIcon;
   return <div className="banner flex-wrap" role="status">

@@ -3,7 +3,7 @@ import type { SpeedPoint } from '../types/ipc';
 import type { PdmStore } from '../store/usePdmStore';
 import { useI18n } from '../i18n';
 import { daemonClient } from '../lib/daemonClient';
-import { linkKind } from '../lib/media';
+import { extractLinks } from '../lib/media';
 import { DismissIcon, MoonIcon, OptionsIcon, PlusIcon, SearchIcon, SunIcon } from '../lib/icons';
 import { filters } from './Sidebar';
 
@@ -48,15 +48,15 @@ export function Titlebar({ store, searchInputRef, isMaximized, onWindowAction }:
     return () => { window.removeEventListener('pointerdown', outside); window.removeEventListener('keydown', key); };
   }, []);
   const add = (value: string) => { setSearch(''); openNewDownload(value); };
-  const selected = Array.from(store.rowsMap.values()).filter(row => store.selectedIds.has(row.id));
+  const selected = store.filteredSortedIds.filter(id => store.selectedIds.has(id)).map(id => store.rowsMap.get(id)!);
   const limited = store.settingsView?.value.limit_enabled;
   const speed = stats?.down_Bps ? formatSpeed(stats.down_Bps) : '0 B/s';
   return <header className="relative z-30 flex min-w-0 items-center gap-2 pl-3" data-tauri-drag-region>
     <div className="search-box">
       <SearchIcon size={16} className="shrink-0" />
       <input ref={searchInputRef} className="min-w-0 flex-1 text-fg" aria-label={t('search')} placeholder={t('search')} value={search}
-        onPaste={e => { const url = e.clipboardData.getData('text').trim(); if (linkKind(url)) { e.preventDefault(); add(url); } }}
-        onKeyDown={e => { if (e.key === 'Enter' && linkKind(search)) add(search); }}
+        onPaste={e => { const links = extractLinks(e.clipboardData.getData('text')); if (links.length) { e.preventDefault(); add(links.map(link => link.url).join('\n')); } }}
+        onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && extractLinks(search).length) add(search); }}
         onChange={e => { setSearch(e.target.value); if (store.nav === 'settings' || store.nav === 'rules') store.setNav('all'); }} />
       {search && <button aria-label={t('clear')} onClick={() => setSearch('')}><DismissIcon size={13} /></button>}
     </div>

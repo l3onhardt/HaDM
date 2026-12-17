@@ -14,7 +14,7 @@ pwsh -File scripts/build-installer.ps1
 
 The script checks SHA-256 hashes for the Inno Setup package and Simplified Chinese translation, verifies the Microsoft signature on the WebView2 bootstrapper and caches tools under `target/`. The UI and extension use separate pnpm lockfiles. The Rust workspace and Tauri application each have their own Cargo lockfile.
 
-Look for `HaDM-1.0.0-Setup-x64.exe` and its `.exe.sha256` in `dist/`. Pass `-PrepareToolsOnly` to provision just the packaging tools. Packaging stages files separately and leaves installation to you.
+Look for `HaDM-1.1.3-Setup-x64.exe` and its `.exe.sha256` in `dist/`. Pass `-PrepareToolsOnly` to provision just the packaging tools. Packaging stages files separately and leaves installation to you.
 
 ## Run and debug
 
@@ -31,7 +31,7 @@ Load `extensions/pdm-browser/dist` from `chrome://extensions/` or `edge://extens
 
 ### Extension signing
 
-A source checkout builds a loadable MV3 directory. The public key in `public/manifest.json` determines the extension ID. Official builds also supply a local signing file at `extensions/pdm-browser/keys/pdm-ext-dev.pem`. The packer checks the public key and signature before writing CRX3. Keep the private key with the publisher. Tests generate an ephemeral RSA key.
+Releases include the unpacked MV3 directory. The public key in `public/manifest.json` determines the extension ID. Use `pnpm --dir extensions/pdm-browser pack:crx` to test CRX3 signing separately. Keep the private key with the publisher. Standard builds need no private key.
 
 Forks publishing under their own identity should update the manifest public key, native host origins, registration scripts and fixed-ID tests together. Windows Authenticode signing is a separate process.
 
