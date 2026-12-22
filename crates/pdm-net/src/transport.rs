@@ -422,6 +422,7 @@ impl ReqwestTransport {
             if let (Some(h3), Some(target)) =
                 (&self.h3_client, self.resolve_h3_target(&current_url))
                 && !proxied
+                && matches!(current_method, Method::GET | Method::HEAD)
             {
                 match h3
                     .execute_hop_with_cache(

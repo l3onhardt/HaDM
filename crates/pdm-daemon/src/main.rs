@@ -7,6 +7,63 @@ use pdm_ipc::{BatchRequest, default_runtime_dir};
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(windows)]
+fn notify_task(
+    daemon: &RunningDaemon,
+    tray: &TrayHandle,
+    event: &pdm_daemon::state::BroadcastEvent,
+) {
+    use pdm_daemon::state::BroadcastEvent::{BrowserStarted, Durable};
+    use pdm_ipc::WsEventPayload::{TaskCompleted, TaskFailed};
+    let (id, completed, failure) = match event {
+        BrowserStarted(id) => (id, false, None),
+        Durable {
+            payload: TaskCompleted(row),
+            ..
+        } => (&row.id, true, None),
+        Durable {
+            payload: TaskFailed(row),
+            ..
+        } => (&row.id, false, Some(row)),
+        _ => return,
+    };
+    let settings = daemon.app.get_settings().value;
+    let zh = settings.locale == pdm_ipc::Locale::ZhCn;
+    if let Some(row) = failure {
+        let reason = row
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or(if zh {
+                "传输失败"
+            } else {
+                "Transfer failed"
+            });
+        tray.notify(
+            if zh {
+                "下载失败"
+            } else {
+                "Download failed"
+            },
+            &format!("{} · {}", row.filename, reason),
+            true,
+        );
+        return;
+    }
+    if completed && !settings.notify_on_complete {
+        return;
+    }
+    let title = match (completed, zh) {
+        (true, true) => "下载完成",
+        (true, false) => "Download complete",
+        (false, true) => "开始下载",
+        (false, false) => "Download started",
+    };
+    if let Ok(task) = daemon.app.get_task_detail(id) {
+        tray.notify(title, &task.final_path, false);
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -91,10 +148,7 @@ async fn main() -> anyhow::Result<()> {
     let db_dir = data_dir.unwrap_or_else(|| runtime_dir.join("data"));
     let db_path = db_dir.join("pdm.sqlite3");
 
-    let default_download_dir = std::env::var("USERPROFILE")
-        .map(|p| PathBuf::from(p).join("Downloads"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("PDM-Downloads"));
-
+    let default_download_dir = pdm_daemon::destination::downloads_dir();
     let daemon = RunningDaemon::start(DaemonConfig {
         runtime_dir,
         db_path: Some(db_path),
@@ -137,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(tray) = &tray_handle {
         tray.set_locale(daemon.app.get_settings().value.locale);
     }
+    let mut focus_failed = daemon.app.draft_focus_failed.subscribe();
     let mut settings_events = daemon.app.subscribe_events();
     let mut shutdown_rx = daemon.app.subscribe_shutdown();
     let mut explicit_quit = false;
@@ -152,7 +207,18 @@ async fn main() -> anyhow::Result<()> {
                     break;
                 }
             }
-            event=settings_events.recv()=>{
+            Ok(id) = focus_failed.recv() => {
+                #[cfg(windows)]
+                if let Some(tray) = &tray_handle && let Ok(draft) = daemon.app.draft(&id) {
+                    let zh = daemon.app.get_settings().value.locale == pdm_ipc::Locale::ZhCn;
+                    tray.notify(if zh {"点击确认下载"} else {"Click to confirm download"}, &draft.filename, false);
+                }
+            }
+            event = settings_events.recv() => {
+                #[cfg(windows)]
+                if let Some(tray) = &tray_handle && let Ok(change) = &event {
+                    notify_task(&daemon, tray, change);
+                }
                 #[cfg(windows)]
                 if matches!(event,
                     Ok(pdm_daemon::state::BroadcastEvent::Durable {
@@ -166,8 +232,9 @@ async fn main() -> anyhow::Result<()> {
                 match action {
                     TrayAction::Show => {
                         tracing::info!("tray requested Open PDM");
-                        tokio::task::spawn_blocking(|| {
-                            if !spawn_pdm_ui(false, None, None) { tracing::warn!("PDM window activation failed"); }
+                        let draft=daemon.app.drafts(None).ok().and_then(|mut list|list.pop());
+                        tokio::task::spawn_blocking(move|| {
+                            if !spawn_pdm_ui(false, draft.as_ref().map(|_|"confirm".into()),draft.map(|d|d.id)) { tracing::warn!("PDM window activation failed"); }
                         });
                     }
                     TrayAction::PauseAll => {

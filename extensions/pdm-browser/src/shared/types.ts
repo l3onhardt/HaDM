@@ -152,6 +152,7 @@ export interface WelcomePayload {
 }
 
 export interface CapturePayload {
+  incognito?: boolean;
   capture_id: string;
   browser_download_id: number;
   source: HttpSource;
@@ -173,6 +174,7 @@ export interface HandoffPayload {
 }
 
 export interface HandoffStatePayload {
+  draft_id?: string; filename?: string;
   state: 'unknown' | 'prepared' | 'committed' | 'aborted';
   task_id: string | null;
 }
@@ -185,6 +187,9 @@ export interface BrowserProbePayload {
 }
 
 export interface BrowserMediaPayload {
+  confirm?: boolean;
+  hint?: Manifest;
+  tracks?: Record<string, {url: string; backup_urls: string[]; container: string}>;
   source: HttpSource;
   selection: Selection;
   manifest_body?: string | null;
@@ -197,6 +202,7 @@ export interface BrowserMediaPayload {
 }
 
 export interface DownloadCreateItem {
+  incognito?: boolean;
   source: DownloadSource;
   filename?: string | null;
   page_title?: string | null;
@@ -204,12 +210,13 @@ export interface DownloadCreateItem {
 }
 
 export interface DownloadCreatePayload {
+  confirm?: boolean;
   items: DownloadCreateItem[];
   mode?: 'start' | 'configure';
 }
 
 export interface UiOpenPayload {
-  view?: 'tasks' | 'settings';
+  view?: 'tasks' | 'settings' | 'confirm' | 'engines';
   task_id?: string | null;
 }
 
@@ -253,6 +260,7 @@ export interface MediaVariant {
   format_selector: string;
 }
 export interface MediaResolution {
+  expires_ms?: number; recommended_variant_id?: string;
   resolution_id: string;
   revision: number;
   status: 'resolving' | 'ready' | 'failed' | 'canceled';
@@ -272,6 +280,7 @@ export interface MediaResolution {
   error: WireError | null;
 }
 export interface ResolvedDownload {
+  confirm?: boolean;
   resolution_id: string;
   revision: number;
   variant_id: string;
@@ -315,6 +324,8 @@ export interface SettingsUpdate {
 export type NativeEvent = { id: null; version: 1 } & (
   | { type: 'rules.sync'; payload: RulesSync }
   | { type: 'media.resolve.updated'; payload: MediaResolution }
+  | { type: 'draft.retry'; payload: { id: string; url: string } }
+  | { type: 'draft.removed'; payload: { id: string; confirmed: boolean } }
   | { type: 'media.task.updated'; payload: TaskRow }
   | { type: 'settings.updated'; payload: SettingsUpdate }
 );
@@ -369,6 +380,7 @@ export interface ExtensionSettings {
 }
 
 export interface SiteOverride {
+  cookies?: boolean;
   pill?: 'on' | 'off';
   intercept?: boolean;
   updatedAt?: number;
@@ -380,6 +392,7 @@ export interface LocalPauseState {
 }
 
 export interface SentTaskRecord {
+  waiting?: boolean;
   task_id: string;
   filename: string;
   sent_at_ms: number;
@@ -425,7 +438,7 @@ export type SafeMediaItem = Omit<MediaItem, 'headers' | 'manifestBody' | 'direct
 export interface PendingHandoffJournalEntry {
   browser_download_id: number;
   created_ms: number;
-  phase: 'prepared' | 'canceling' | 'canceled';
+  phase: 'prepare_sent' | 'abort_pending' | 'prepared' | 'canceling' | 'canceled';
   method?: 'GET' | 'POST';
 }
 
@@ -451,7 +464,7 @@ export interface BatchLinkItem {
 // ── Internal Extension Messaging ─────────────────────────────────────────────
 
 export type ContentToSwMessage =
-  | { type: 'resolve.start'; tabId?: number; frameId?: number; retry?: boolean }
+  | { type: 'resolve.start'; cookies?: boolean; tabId?: number; frameId?: number; retry?: boolean }
   | { type: 'resolve.download'; tabId?: number; request: ResolvedDownload }
   | { type: 'task.reveal'; task_id: string }
   | {
@@ -561,7 +574,7 @@ export type ContentToSwMessage =
     }
   | {
       type: 'ui.open_pdm';
-      view?: 'tasks' | 'settings';
+      view?: 'tasks' | 'settings' | 'confirm' | 'engines';
       task_id?: string | null;
     }
   | {
@@ -607,7 +620,8 @@ export type ContentToSwMessage =
 
 export type SwToContentMessage =
   | { type: 'sw.task'; task: TaskRow }
-  | { type: 'sw.started'; id: string; filename: string }
+  | { type: 'sw.started'; waiting?: boolean; media?: boolean; id: string; filename: string }
+  | { type: 'sw.draft_canceled'; id: string }
   | {
       type: 'sw.media_updated';
       session?: SessionView;

@@ -195,8 +195,9 @@ if (!(window as unknown as Record<string, unknown>).__pdmIsolatedInit) {
       evaluate();
       if (!item.manifest) void sendToSw({ type: 'media.probe_item', mediaKey: item.mediaKey });
     },
-    resolve: retry => {
-      void sendToSw({ type: 'resolve.start', retry });
+    tools: () => { void sendToSw({ type: 'ui.open_pdm', view: 'engines' }); },
+    resolve: (retry, cookies) => {
+      void sendToSw({ type: 'resolve.start', retry, cookies });
       const item = tabItems.find(i => i.mediaKey === activeKey);
       if (item && !item.probed) void sendToSw({ type: 'media.probe_item', mediaKey: activeKey });
     },
@@ -457,9 +458,15 @@ if (!(window as unknown as Record<string, unknown>).__pdmIsolatedInit) {
         toast.show({ text: msg.text, taskId: msg.taskId, filename: msg.filename, durationMs: msg.durationMs });
         break;
       case 'sw.started':
-        toast.task(msg.id, msg.filename);
+        if (msg.media) pill.showTask(msg.id, undefined, msg.waiting);
+        if (msg.waiting) toast.show({ text: t('waiting'), filename: msg.filename, taskId: msg.id });
+        else toast.task(msg.id, msg.filename);
+        break;
+      case 'sw.draft_canceled':
+        pill.clearTask(msg.id);
         break;
       case 'sw.task':
+        if (msg.task.is_media) pill.showTask(msg.task.id, msg.task);
         toast.task(msg.task.id, msg.task.filename, msg.task);
         break;
       case 'sw.command':

@@ -8,7 +8,7 @@ import {
   type CompiledInterceptionRules,
 } from '@/shared/rules';
 import {
-  loadCachedRules,
+  DEFAULT_SETTINGS, loadCachedRules,
   loadLocalPause,
   loadPendingHandoffs,
   loadSettings,
@@ -20,12 +20,12 @@ import {
 } from '@/shared/storage';
 import type {
   CapturePayload,
-  GestureEvent,
+  GestureEvent, HandoffStatePayload,
   HttpHeaders,
   RulesSync,
 } from '@/shared/types';
 import type { NativeClient } from './native-client';
-import { collectCookiesForUrl, type MediaSniffer } from './sniffer';
+import { cookieStore, collectCookiesForUrl, type MediaSniffer } from './sniffer';
 
 interface ActiveDownloadHold {
   captureId: string;
@@ -37,6 +37,7 @@ interface ActiveDownloadHold {
   sizeBytes: number | null;
   referrer: string | null;
   incognito: boolean;
+  request: ReturnType<MediaSniffer['findRequestForDownload']>;
   suggest?: (suggestion?: chrome.downloads.FilenameSuggestion) => void;
   paused?: boolean;
   promise?: Promise<void>;
@@ -47,6 +48,10 @@ interface ActiveDownloadHold {
  */
 export class InterceptionController {
   private compiledRules: CompiledInterceptionRules = compileInterceptionRules(1, DEFAULT_INTERCEPTION_RULES);
+  private settings = DEFAULT_SETTINGS;
+  private overrides: Awaited<ReturnType<typeof loadSiteOverrides>> = {};
+  private pause: Awaited<ReturnType<typeof loadLocalPause>> = null;
+  private attached?: (tab: number, id: string, name: string, waiting: boolean) => void;
   private recovering = new Set<string>();
   private retryTimer?: ReturnType<typeof setTimeout>;
   private gestures: GestureEvent[] = [];
@@ -65,12 +70,30 @@ export class InterceptionController {
   setCallbacks(opts: {
     onToast: (tabId: number | null, msg: { text: string; filename?: string; taskId?: string | null; fallbackUrl?: string | null }) => void;
     onBadgeFlash: () => void;
+    attached?: InterceptionController['attached'];
   }): void {
     this.onToast = opts.onToast;
     this.onBadgeFlash = opts.onBadgeFlash;
+    this.attached = opts.attached;
   }
 
   async init(): Promise<void> {
+    let version = 0;
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'sync' && changes.settings) {
+        const value = changes.settings.newValue as Partial<typeof DEFAULT_SETTINGS> | undefined;
+        this.settings = { ...DEFAULT_SETTINGS, ...value, toast: { ...DEFAULT_SETTINGS.toast, ...value?.toast } };
+        version++;
+      }
+      if (area === 'sync' && changes.siteOverrides) { this.overrides = (changes.siteOverrides.newValue ?? {}) as typeof this.overrides; version++; }
+      if (area === 'session' && changes['pause.local']) { this.pause = (changes['pause.local'].newValue ?? null) as typeof this.pause; version++; }
+    });
+    let before;
+    do {
+      before = version;
+      const values = await Promise.all([loadSettings(), loadSiteOverrides(), loadLocalPause()]);
+      if (before === version) [this.settings, this.overrides, this.pause] = values;
+    } while (before !== version);
     const cached = await loadCachedRules();
     this.compiledRules = compileInterceptionRules(cached.rev, cached.interception);
   }
@@ -135,17 +158,17 @@ export class InterceptionController {
             const [existing] = await chrome.downloads.search({ id });
             if (existing?.state === 'in_progress') await chrome.downloads.cancel(id);
           }
-          await this.finishCommitted(id, captureId);
+          await this.finishCommitted(id, captureId, status);
           continue;
         }
         // A crash between cancel() and the second journal write leaves 'canceling'.
         const [item] = await chrome.downloads.search({ id });
-        const canceled = entry.phase === 'canceled' ||
+        const canceled = (item?.state !== 'complete' && entry.phase === 'canceled') ||
           (entry.phase === 'canceling' && (!item || item.state === 'interrupted'));
         if (canceled) {
           if (status.state === 'prepared') {
             const result = await this.native.interceptCommit(captureId);
-            if (result.state === 'committed') await this.finishCommitted(id, captureId);
+            if (result.state === 'committed') await this.finishCommitted(id, captureId, result);
           } else if (status.state === 'aborted' && item && entry.method === 'GET' && isHttpUrl(item.url)) {
             // Only a definitive abort permits a new GET. Never replay a POST or an unknown outcome.
             this.allowNextChromeDownload(item.url);
@@ -154,7 +177,7 @@ export class InterceptionController {
           }
           continue;
         }
-        if (status.state === 'prepared') {
+        if (status.state === 'prepared' || (status.state === 'unknown' && ['prepare_sent','abort_pending'].includes(entry.phase))) {
           const result = await this.native.interceptAbort(captureId);
           if (result.state === 'committed') continue;
         }
@@ -177,7 +200,8 @@ export class InterceptionController {
     }, delay);
   }
 
-  private async finishCommitted(id: number, captureId: string): Promise<void> {
+  private async finishCommitted(id: number, captureId: string, restored?: HandoffStatePayload): Promise<void> {
+    if (restored?.task_id) this.attached?.(-1, restored.task_id, restored.filename || 'HaDM', !!restored.draft_id);
     await removePendingHandoff(captureId).catch(() => {});
     await chrome.downloads.erase({ id }).catch(() => {});
   }
@@ -220,12 +244,8 @@ export class InterceptionController {
     // Zero-flicker Alt bypass: return immediately without pausing!
     if (altBypass) return;
 
-    const req = this.sniffer.findRequestForDownload(item.url, item.finalUrl);
-    const [settings, siteOverrides, localPause] = await Promise.all([
-      loadSettings(),
-      loadSiteOverrides(),
-      loadLocalPause(),
-    ]);
+    const req = this.sniffer.findRequestForDownload(item.url, item.finalUrl, item.incognito);
+    const { settings, overrides: siteOverrides, pause: localPause } = this;
 
     const pageOrigin = item.referrer && isHttpUrl(item.referrer) ? new URL(item.referrer).origin : req?.headers.origin ?? null;
     const etld1 = extractEtld1(pageOrigin || url);
@@ -268,14 +288,14 @@ export class InterceptionController {
       mime: item.mime || req?.mime || null,
       sizeBytes: item.totalBytes >= 0 ? item.totalBytes : req?.contentLength ?? null,
       referrer: item.referrer || req?.headers.referer || null,
-      incognito: item.incognito,
+      incognito: item.incognito, request: req,
     };
     this.activeHolds.set(item.id, hold);
 
     // Immediately pause Chrome download to stop duplicate I/O
     try {
       await upsertPendingHandoff(hold.captureId, {
-        browser_download_id: item.id, created_ms: Date.now(), phase: 'prepared', method: req?.method ?? 'GET',
+        browser_download_id: item.id, created_ms: Date.now(), phase: 'prepare_sent', method: req?.method ?? 'GET',
       });
       await chrome.downloads.pause(item.id);
       hold.paused = true;
@@ -287,6 +307,7 @@ export class InterceptionController {
       return;
     }
 
+    if (hold.suggest && !hold.promise) hold.promise = this.executeTwoPhaseHandoff(hold);
     // If onDeterminingFilename hasn't fired within 80ms, proceed anyway
     setTimeout(() => {
       if (this.activeHolds.has(item.id) && !hold.promise) {
@@ -296,7 +317,7 @@ export class InterceptionController {
   }
 
   private async buildCapture(hold: ActiveDownloadHold): Promise<CapturePayload> {
-    const req = this.sniffer.findRequestForDownload(hold.url, hold.finalUrl);
+    const req = hold.request;
     const pageOrigin = hold.referrer && isHttpUrl(hold.referrer) ? new URL(hold.referrer).origin : null;
 
     let pageTitle: string | null = null;
@@ -310,18 +331,23 @@ export class InterceptionController {
     }
 
     const headers: HttpHeaders = { ...(req?.headers ?? {}) };
+    if (req && new URL(req.url).origin !== new URL(hold.finalUrl).origin) { delete headers.cookie; delete headers.authorization; }
     if (hold.referrer && !headers.referer && isHttpUrl(hold.referrer)) {
       headers.referer = hold.referrer;
     }
     if (!headers['user-agent']) {
       headers['user-agent'] = navigator.userAgent;
     }
-    if (!headers.cookie) {
-      const cookie = await collectCookiesForUrl(hold.finalUrl, pageOrigin);
+    if (req && hold.incognito && !(await chrome.tabs.get(req.tabId)).incognito) throw new Error('Cookie store mismatch');
+    const store = await cookieStore(req?.tabId, hold.incognito);
+    if (hold.incognito) { delete headers.cookie; delete headers.authorization; }
+    if (store !== null && !headers.cookie) {
+      const cookie = await collectCookiesForUrl(hold.finalUrl, pageOrigin, store);
       if (cookie) headers.cookie = cookie;
     }
 
     const capture: CapturePayload = {
+      ...(hold.incognito && this.native.supports('download.draft') ? { incognito: true } : {}),
       capture_id: hold.captureId,
       browser_download_id: hold.browserDownloadId,
       source: {
@@ -345,16 +371,18 @@ export class InterceptionController {
 
   private async executeTwoPhaseHandoff(hold: ActiveDownloadHold): Promise<void> {
     const { captureId, browserDownloadId: id } = hold;
-    let prepared = false;
+    let complete = false;
+    let prepareSent = false;
     let cancelIssued = false;
     let committed = false;
     let finished = false;
     try {
       const capture = await this.buildCapture(hold);
+      prepareSent = true;
       const decision = await this.native.interceptDownload(capture);
       if (!decision.accepted) return;
       committed = decision.state === 'committed';
-      prepared = !committed;
+      prepareSent = !committed;
       const journal = {
         browser_download_id: id, created_ms: Date.now(), method: capture.source.method,
       };
@@ -362,6 +390,12 @@ export class InterceptionController {
       await upsertPendingHandoff(captureId, { ...journal, phase: 'canceling' });
       cancelIssued = true;
       await chrome.downloads.cancel(id);
+      const [after] = await chrome.downloads.search({ id });
+      if (after?.state === 'complete' || after?.state === 'in_progress') {
+        complete = after.state === 'complete';
+        cancelIssued = false;
+        return;
+      }
       await upsertPendingHandoff(captureId, { ...journal, phase: 'canceled' }).catch(() => {});
       const result = committed ? decision : await this.native.interceptCommit(captureId);
       committed = result.state === 'committed';
@@ -369,22 +403,29 @@ export class InterceptionController {
       await this.finishCommitted(id, captureId);
       finished = true;
       const taskId = result.task_id ?? decision.task_id;
-      const filename = capture.filename || new URL(hold.finalUrl).pathname.split('/').pop() || 'PDM';
-      await recordSentTask({ task_id: taskId, filename, sent_at_ms: Date.now() }).catch(() => {});
+      const filename = ('filename' in result && result.filename) || capture.filename || new URL(hold.finalUrl).pathname.split('/').pop() || 'PDM';
+      if (!this.attached) await recordSentTask({ task_id: taskId, filename, sent_at_ms: Date.now() }).catch(() => {});
+      const waiting = 'draft_id' in result && Boolean(result.draft_id);
+      this.attached?.(capture.tab_id ?? -1, taskId, filename, waiting);
       this.onBadgeFlash?.();
-      const settings = await loadSettings();
+      const settings = this.settings;
       if (settings.toast.otherSends) {
-        this.onToast?.(capture.tab_id, { text: t('downloading'), filename, taskId });
+        this.onToast?.(capture.tab_id, { text: t(waiting ? 'waiting' : 'downloading'), filename, taskId });
       }
     } catch {
       // The durable phase, never the exception type, determines recovery.
     } finally {
       try { hold.suggest?.(); } catch { /* Chrome may have already closed the prompt. */ }
       if (!cancelIssued && !committed) {
-        if (prepared) await this.native.interceptAbort(captureId).catch(() => {});
+        let aborted = !prepareSent;
+        if (prepareSent) {
+          await upsertPendingHandoff(captureId, { browser_download_id: id, created_ms: Date.now(), phase: 'abort_pending' }).catch(() => {});
+          aborted = await this.native.interceptAbort(captureId).then(r => r.state === 'aborted').catch(() => false);
+          if (!aborted) this.retryLater(2000);
+        }
         try {
-          await chrome.downloads.resume(id);
-          await removePendingHandoff(captureId);
+          if (!complete) await chrome.downloads.resume(id);
+          if (aborted) await removePendingHandoff(captureId);
         } catch { /* Keep the pre-cancel journal until reconciliation. */ }
       }
       this.activeHolds.delete(id);

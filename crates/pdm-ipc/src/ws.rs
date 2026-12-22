@@ -75,6 +75,12 @@ pub struct SnapshotPayload {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum WsEventPayload {
+    #[serde(rename = "draft.created")]
+    DraftCreated(crate::DownloadDraft),
+    #[serde(rename = "draft.updated")]
+    DraftUpdated(crate::DownloadDraft),
+    #[serde(rename = "draft.removed")]
+    DraftRemoved { id: String, confirmed: bool },
     #[serde(rename = "media.resolve.updated")]
     MediaResolveUpdated(crate::MediaResolution),
     #[serde(rename = "tools.updated")]

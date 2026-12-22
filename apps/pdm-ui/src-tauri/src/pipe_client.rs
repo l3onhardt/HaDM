@@ -485,6 +485,7 @@ async fn request_json_with_runtime(
         "/api/v1/update/check" | "/api/v1/update/install" => Duration::from_secs(120),
         "/api/v1/tools/install" => Duration::from_secs(540),
         "/api/v1/probe" | "/api/v1/tasks" | "/api/v1/tools/status" => Duration::from_secs(60),
+        p if p.starts_with("/api/v1/download-drafts/") => Duration::from_secs(60),
         _ => HTTP_IO_TIMEOUT,
     };
     let raw = tokio::time::timeout(timeout, async {

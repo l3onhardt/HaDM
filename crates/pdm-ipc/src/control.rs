@@ -34,6 +34,8 @@ pub struct TransferHandshake {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum TransferCommand {
     Resolve {
+        #[serde(default)]
+        proxy: Option<crate::ProxyConfig>,
         request_id: String,
         request: crate::StartMediaResolutionRequest,
         paths: crate::ToolPaths,

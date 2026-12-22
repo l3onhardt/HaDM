@@ -3,6 +3,7 @@ import { formatBytes, formatDuration } from './format';
 import { t } from './i18n';
 
 export interface Choice {
+  recommended?: boolean;
   id: string;
   height: number;
   hdr: boolean;
@@ -39,8 +40,9 @@ export function choicesFor(session?: SessionView, item?: SafeMediaItem): Choice[
         return [{ id, label: [track.language, track.codec, rate].filter(Boolean).join(' · ') || id }];
       });
       return {
+        recommended: result.recommended_variant_id === v.id,
         id: v.id, height: heightOf(v.width, v.height, v.quality_label), hdr: v.hdr, fps: v.fps ?? 0,
-        codec: v.codec, containers: [v.container], bytes: v.estimated_bytes, audio,
+        codec: v.audio_only ? v.quality_label || v.codec : v.codec, containers: [...new Set([v.container, ...(v.audio_only ? ['m4a'] : ['mp4']), 'mkv'])].filter(c => ['original','mp4','webm','m4a','mkv'].includes(c)), bytes: v.estimated_bytes, audio,
         kind: v.audio_only ? 'audio' : v.has_audio || audio.length ? 'video' : 'silent',
         message: audio_id => ({ type: 'resolve.download', request: {
           resolution_id: result.resolution_id, revision: result.revision, variant_id: v.id, audio_id,
@@ -81,7 +83,8 @@ export function rank(choices: Choice[], settings: ExtensionSettings) {
   const all = choices.slice().sort((a, b) => b.height - a.height || score(b) - score(a));
   const video = all.filter(c => c.kind === 'video');
   const tiers = video.filter((v, i) => video.findIndex(x => x.height === v.height) === i);
-  const best = tiers.find(v => !settings.qualityHeight || v.height > 0 && v.height <= settings.qualityHeight) ??
+  const preferred = all.find(v => v.recommended && v.kind !== 'silent');
+  const best = preferred ?? tiers.find(v => !settings.qualityHeight || v.height > 0 && v.height <= settings.qualityHeight) ??
     tiers.filter(v => v.height).at(-1) ?? tiers.at(0);
   return { all, tiers, best, audio: all.filter(c => c.kind === 'audio') };
 }
@@ -90,7 +93,7 @@ export function choiceText(c: Choice) {
   const quality = qualityName(c.height);
   const level = c.height >= 2160 ? t('uhd') : c.height >= 1080 ? t('hd') : c.height >= 720 ? t('sd') : '';
   const title = c.kind === 'audio' ? t('onlyAudio') : [quality, level].filter(Boolean).join(' ');
-  return [c.kind === 'silent' && t('onlyVideo'), title, c.hdr && 'HDR', c.fps >= 50 && Math.round(c.fps) + t('fps'),
+  return [c.kind === 'silent' && t('onlyVideo'), title, c.codec, c.hdr && 'HDR', c.fps >= 50 && Math.round(c.fps) + t('fps'),
     c.bytes && t('approx') + formatBytes(c.bytes)].filter(Boolean).join(' · ');
 }
 
@@ -107,8 +110,8 @@ export function downloadMessage(choice: Choice, settings: ExtensionSettings, aud
   const audio = choice.audio.find(a => a.id === audioId) ?? choice.audio[0];
   const preferred = choice.containers.includes(settings.container) ? settings.container : choice.containers[0];
   const message = choice.message(audio?.id, container ?? preferred);
-  if (message.type === 'resolve.download' && settings.container !== 'original' && choice.kind === 'video') {
-    message.request.container = settings.container;
+  if (message.type === 'resolve.download' && (container || (settings.container !== 'original' && choice.kind === 'video'))) {
+    message.request.container = (container ?? settings.container) as ContainerFmt;
   }
   return message;
 }

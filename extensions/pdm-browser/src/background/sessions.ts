@@ -30,7 +30,7 @@ export class MediaSessions {
 
   constructor(
     private native: Pick<NativeClient, 'resolveStart' | 'resolveCancel' | 'resolveStatus' | 'resolveDownload' | 'isConnected'>,
-    private headers: (url: string) => Promise<HttpHeaders>,
+    private headers: (url: string, tabId: number) => Promise<HttpHeaders>,
     private changed: (tabId: number) => void,
   ) {}
 
@@ -132,11 +132,11 @@ export class MediaSessions {
     this.entries.set(key(s), s);
     this.persist(s);
     this.changed(s.tabId);
-    s.pending = this.begin(s).finally(() => { s.pending = undefined; });
+    s.pending = this.begin(s, retry).finally(() => { s.pending = undefined; });
     return s.pending;
   }
 
-  private async begin(s: Session) {
+  private async begin(s: Session, retry: boolean) {
     const current = () => this.entries.get(key(s)) === s;
     try {
       // The initial MAIN-world scan often supplies playinfo in the same frame.
@@ -145,10 +145,11 @@ export class MediaSessions {
         await new Promise(resolve => setTimeout(resolve, 120));
         if (!current()) return;
       }
-      const headers = await this.headers(s.url);
+      const headers = await this.headers(s.url, s.tabId);
+      const title = extractSpaVideoId(s.url)?.startsWith('bili:') ? await chrome.tabs?.get?.(s.tabId).then(tab => tab.title).catch(() => undefined) : undefined;
       if (!current()) return;
       if (!this.native.isConnected()) { s.error = 'DAEMON_UNREACHABLE'; return; }
-      const result = await this.native.resolveStart({ url: s.url, headers, captured: s.captured });
+      const result = await this.native.resolveStart({ url: s.url, headers, captured: retry ? undefined : s.captured, ...(title ? { page_title: title } : {}), ...(retry ? { force_refresh: true } : {}) });
       if (!current()) { this.cancel(result.resolution_id); return; }
       s.result = result;
       this.scheduleRefresh(s);
@@ -190,6 +191,22 @@ export class MediaSessions {
         (request.audio_id && !variant.audio_ids.includes(request.audio_id))) {
       throw Object.assign(new Error(), { code: 'STALE_MEDIA' });
     }
-    return this.native.resolveDownload({ ...request, start: true, request_id: request.request_id ?? uuidv4() });
+    const submit = (choice: ResolvedDownload) => this.native.resolveDownload({ ...choice, start: true, request_id: choice.request_id ?? uuidv4() });
+    if (!result.expires_ms || result.expires_ms > Date.now() + 2000) {
+      try { return await submit(request); }
+      catch (error) { if (!/NOT_FOUND|EXPIRED/.test(rpcCode(error))) throw error; }
+    }
+    const frame = this.get(tabId, view!.frameId)!;
+    await this.start(frame, true);
+    const fresh = this.get(tabId, frame.frameId);
+    if (!fresh?.result || fresh.url !== frame.url) throw { code: fresh?.error ?? 'STALE_MEDIA' };
+    const deadline = Date.now() + 50_000;
+    while (fresh.result.status === 'resolving' && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      if (this.get(tabId, frame.frameId) !== fresh) throw { code: 'STALE_MEDIA' };
+      this.update(await this.native.resolveStatus(fresh.result.resolution_id));
+    }
+    if (!fresh.result.plan?.variants.some(v => v.id === request.variant_id)) throw fresh.result.error ?? { code: 'STALE_MEDIA' };
+    return submit({ ...request, resolution_id: fresh.result.resolution_id, revision: fresh.result.revision });
   }
 }

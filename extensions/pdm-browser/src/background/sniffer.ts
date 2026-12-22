@@ -34,6 +34,7 @@ import type {
 
 export interface TrackedRequest {
   requestId: string;
+  incognito?: boolean;
   tabId: number;
   frameId: number;
   url: string;
@@ -44,6 +45,7 @@ export interface TrackedRequest {
   secFetchDest: string | null;
   postBodyBase64: string | null;
   postReplayable: boolean;
+  pendingBody?: chrome.webRequest.OnBeforeRequestDetails['requestBody'];
   mime: string | null;
   contentLength: number | null;
   contentRangeTotal: number | null;
@@ -117,10 +119,10 @@ export function sanitizeRequestHeaders(rawHeaders: chrome.webRequest.HttpHeader[
 }
 
 /** Collects cookies for a URL including CHIPS partitionKey when available (§7.3). */
-export async function collectCookiesForUrl(url: string, topLevelSite?: string | null): Promise<string | undefined> {
+export async function collectCookiesForUrl(url: string, topLevelSite?: string | null, storeId?: string): Promise<string | undefined> {
   if (!isHttpUrl(url)) return undefined;
   try {
-    const details: chrome.cookies.GetAllDetails = { url };
+    const details: chrome.cookies.GetAllDetails = { url, storeId };
     if (topLevelSite && isHttpUrl(topLevelSite)) {
       const origin = new URL(topLevelSite).origin;
       (details as chrome.cookies.GetAllDetails & { partitionKey?: { topLevelSite: string } }).partitionKey = {
@@ -133,7 +135,7 @@ export async function collectCookiesForUrl(url: string, topLevelSite?: string | 
     return joined.slice(0, 16_384);
   } catch {
     try {
-      const list = await chrome.cookies.getAll({ url });
+      const list = await chrome.cookies.getAll({ url, storeId });
       if (!list.length) return undefined;
       return list.map((c) => `${c.name}=${c.value}`).join('; ').slice(0, 16_384);
     } catch {
@@ -142,12 +144,19 @@ export async function collectCookiesForUrl(url: string, topLevelSite?: string | 
   }
 }
 
-function encodePostBody(
+export async function cookieStore(tabId: number | undefined, incognito: boolean) {
+  if (!incognito) return undefined;
+  if (tabId == null || tabId < 0) return null;
+  const stores = await chrome.cookies.getAllCookieStores().catch(() => []);
+  return stores.find(s => s.tabIds.includes(tabId))?.id ?? null;
+}
+
+export function encodePostBody(
   body: chrome.webRequest.OnBeforeRequestDetails['requestBody'],
   contentType: string | undefined
 ): { base64: string | null; replayable: boolean } {
-  if (!body) return { base64: null, replayable: true };
-  if (body.error) return { base64: null, replayable: false };
+  if (!body || contentType?.toLowerCase().includes('multipart/')) return { base64: null, replayable: false };
+  if (body.error || (body.formData && !contentType?.toLowerCase().startsWith('application/x-www-form-urlencoded'))) return { base64: null, replayable: false };
 
   let bytes: Uint8Array | null = null;
   if (body.raw && body.raw.length > 0) {
@@ -180,7 +189,7 @@ function encodePostBody(
     }
   }
 
-  if (!bytes || bytes.byteLength === 0) return { base64: null, replayable: true };
+  if (!bytes || bytes.byteLength === 0) return { base64: null, replayable: false };
 
   let bin = '';
   for (let i = 0; i < bytes.byteLength; i++) {
@@ -345,11 +354,12 @@ export class MediaSniffer {
   }
 
   /** Finds best matching tracked request for a DownloadItem by URL or redirect chain (D4). */
-  findRequestForDownload(url: string, finalUrl?: string): TrackedRequest | null {
+  findRequestForDownload(url: string, finalUrl?: string, incognito?: boolean): TrackedRequest | null {
     const now = Date.now();
     let best: TrackedRequest | null = null;
     for (const req of this.requests.values()) {
       if (now - req.timestampMs > SNIFFER_DEFAULTS.REQUEST_RING_TTL_MS) continue;
+      if (incognito != null && !!req.incognito !== incognito) continue;
       if (
         req.url === url ||
         (finalUrl && req.url === finalUrl) ||
@@ -379,7 +389,14 @@ export class MediaSniffer {
     return false;
   }
 
+  private privateTabs = new Map<number, boolean>();
   registerWebRequestListeners(): void {
+    const remember = (tab: chrome.tabs.Tab) => {
+      if (tab.id != null) this.privateTabs.set(tab.id, tab.incognito);
+    };
+    chrome.tabs.onCreated?.addListener(remember);
+    chrome.tabs.onRemoved.addListener(id => this.privateTabs.delete(id));
+    void chrome.tabs.query({}).then(tabs => tabs.forEach(remember));
     const filter: chrome.webRequest.RequestFilter = { urls: ['http://*/*', 'https://*/*'] };
 
     chrome.webRequest.onBeforeRequest.addListener(
@@ -387,7 +404,7 @@ export class MediaSniffer {
         if (details.tabId < 0) return undefined;
         const method = details.method === 'POST' ? 'POST' : 'GET';
         const tracked: TrackedRequest = {
-          requestId: details.requestId,
+          requestId: details.requestId, incognito: this.privateTabs.get(details.tabId),
           tabId: details.tabId,
           frameId: details.frameId,
           url: details.url,
@@ -406,10 +423,9 @@ export class MediaSniffer {
           redirectChain: [details.url],
           timestampMs: Date.now(),
         };
-        if (method === 'POST' && details.requestBody) {
-          const enc = encodePostBody(details.requestBody, undefined);
-          tracked.postBodyBase64 = enc.base64;
-          tracked.postReplayable = enc.replayable;
+        if (method === 'POST') {
+          tracked.pendingBody = details.requestBody;
+          tracked.postReplayable = false;
         }
         this.recordRequest(tracked);
         return undefined;
@@ -431,6 +447,14 @@ export class MediaSniffer {
         const req = this.requests.get(details.requestId);
         if (!req) return;
         const { headers, secFetchDest } = sanitizeRequestHeaders(details.requestHeaders);
+        if (req.method === 'POST') {
+          const ct = details.requestHeaders?.find(h => h.name.toLowerCase() === 'content-type')?.value;
+          const enc = encodePostBody(req.pendingBody, ct);
+          delete req.pendingBody;
+          req.postReplayable = enc.replayable;
+          req.postBodyBase64 = enc.base64;
+          if (ct) headers['content-type'] = ct;
+        }
         req.headers = headers;
         req.secFetchDest = secFetchDest;
         req.timestampMs = Date.now();

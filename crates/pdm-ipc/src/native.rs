@@ -88,6 +88,8 @@ pub struct WelcomePayload {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapturePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incognito: Option<bool>,
     pub capture_id: String,
     pub browser_download_id: u64,
     pub source: HttpSource,
@@ -126,6 +128,8 @@ pub enum DecisionPayload {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<bool>,
     pub capture_id: String,
 }
 
@@ -141,6 +145,12 @@ pub enum HandoffState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffStatePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<crate::WireCategory>,
     pub state: HandoffState,
     pub task_id: Option<String>,
 }
@@ -160,6 +170,12 @@ pub struct BrowserProbeRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserMediaRequest {
+    #[serde(default)]
+    pub hint: Option<WireManifest>,
+    #[serde(default)]
+    pub tracks: std::collections::BTreeMap<String, BrowserTrack>,
+    #[serde(default)]
+    pub confirm: Option<bool>,
     pub source: HttpSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<WireSelection>,
@@ -181,13 +197,24 @@ pub struct BrowserMediaRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BrowserTrack {
+    pub url: String,
+    pub backup_urls: Vec<String>,
+    pub container: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BrowserMediaResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
     pub task_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserCreateItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incognito: Option<bool>,
     pub source: WireSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
@@ -202,11 +229,14 @@ pub struct BrowserCreateItem {
 pub enum BrowserCreateMode {
     Start,
     Configure,
+    Quick,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserCreateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<bool>,
     pub items: Vec<BrowserCreateItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<BrowserCreateMode>,
@@ -215,12 +245,18 @@ pub struct BrowserCreateRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserCreateResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<serde_json::Value>,
     pub task_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserUiView {
+    Confirm,
+    Engines,
     Tasks,
     Settings,
 }
@@ -249,6 +285,8 @@ pub struct RulesAckPayload {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum NativeRequestBody {
+    #[serde(rename = "draft.retried")]
+    DraftRetried { task_id: String, success: bool },
     #[serde(rename = "media.resolve.start")]
     MediaResolveStart(crate::StartMediaResolutionRequest),
     #[serde(rename = "media.resolve.status")]
@@ -296,6 +334,8 @@ pub struct NativeRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum NativeResponseBody {
+    #[serde(rename = "draft.retried.result")]
+    DraftRetried(EmptyObject),
     #[serde(rename = "media.resolve.start.result")]
     MediaResolveStartResult(crate::MediaResolution),
     #[serde(rename = "media.resolve.status.result")]

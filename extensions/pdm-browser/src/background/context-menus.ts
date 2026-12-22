@@ -1,10 +1,10 @@
 import { t } from '@/shared/i18n';
 import { FRAME_LIMITS } from '@/config/defaults';
-import { isHttpUrl, isMagnetUri, sanitizePageTitle } from '@/shared/etld1';
-import { recordSentTask, loadSettings } from '@/shared/storage';
+import { extractEtld1, isHttpUrl, isMagnetUri, sanitizePageTitle } from '@/shared/etld1';
+import { recordSentTask, loadSettings, loadSiteOverrides } from '@/shared/storage';
 import type { DownloadCreateItem, HttpHeaders } from '@/shared/types';
 import type { NativeClient } from './native-client';
-import { collectCookiesForUrl } from './sniffer';
+import { collectCookiesForUrl, cookieStore } from './sniffer';
 
 export const MENU_IDS = {
   DOWNLOAD_LINK: 'pdm.download_link',
@@ -85,6 +85,9 @@ export async function submitDirectDownloads(
   native: NativeClient,
   items: Array<{ url: string; filename?: string | null }>,
   opts: {
+    tabId?: number;
+    attach?: (id: string, name: string, waiting: boolean) => void;
+    failed?: (url: string, error?: string) => void;
     pageUrl: string;
     pageTitle: string;
     mode?: 'start' | 'configure';
@@ -97,9 +100,25 @@ export async function submitDirectDownloads(
   const sanitizedTitle = sanitizePageTitle(opts.pageTitle) || null;
   const allTaskIds: string[] = [];
   const { allowSiteCookies } = await loadSettings();
+  const overrides = await loadSiteOverrides();
+  const tab = opts.tabId != null && opts.tabId >= 0 ? await chrome.tabs.get(opts.tabId).catch(() => undefined) : undefined;
+  const store = tab ? await cookieStore(tab.id, tab.incognito) : null;
 
-  for (let i = 0; i < valid.length; i += FRAME_LIMITS.DOWNLOAD_CREATE_MAX_ITEMS) {
-    const slice = valid.slice(i, i + FRAME_LIMITS.DOWNLOAD_CREATE_MAX_ITEMS);
+  // A page resolution can take 45 seconds. Keep it within its own native RPC deadline.
+  const groups: (typeof valid)[] = [];
+  let direct: typeof valid = [];
+  for (const entry of valid) {
+    const url = new URL(entry.url);
+    const page = /(^|[.])(youtu[.]be|youtube[.]com|b23[.]tv|bilibili[.]com|vimeo[.]com|x[.]com|twitter[.]com|tiktok[.]com|twitch[.]tv|instagram[.]com|dailymotion[.]com)$/i.test(url.hostname);
+    if (page || direct.length >= FRAME_LIMITS.DOWNLOAD_CREATE_MAX_ITEMS) {
+      if (direct.length) groups.push(direct);
+      direct = [];
+    }
+    if (page) groups.push([entry]);
+    else direct.push(entry);
+  }
+  if (direct.length) groups.push(direct);
+  for (const slice of groups) {
     const payloadItems: DownloadCreateItem[] = [];
 
     for (const entry of slice) {
@@ -107,10 +126,11 @@ export async function submitDirectDownloads(
         'user-agent': navigator.userAgent,
       };
       if (isHttpUrl(opts.pageUrl)) headers.referer = opts.pageUrl;
-      const cookie = allowSiteCookies && await collectCookiesForUrl(entry.url);
+      const cookie = store !== null && (overrides[extractEtld1(entry.url)]?.cookies ?? allowSiteCookies) && await collectCookiesForUrl(entry.url, undefined, store);
       if (cookie) headers.cookie = cookie;
 
       payloadItems.push({
+        ...(tab?.incognito && native.supports('download.draft') ? { incognito: true } : {}),
         source: {
           type: 'http',
           url: entry.url,
@@ -128,9 +148,15 @@ export async function submitDirectDownloads(
       mode: opts.mode ?? 'start',
     });
 
-    for (let j = 0; j < res.task_ids.length; j++) {
-      const tid = res.task_ids[j];
-      const src = slice[j];
+    const results = res.results ?? [...res.task_ids,...(res.draft_ids ?? [])].map((task_id, index) => ({ index, task_id, draft_id: res.draft_ids?.includes(task_id) ? task_id : undefined, filename: undefined, error: undefined }));
+    for (const result of results) {
+      const tid = result.draft_id ?? result.task_id;
+      if (!tid) {
+        opts.failed?.(slice[result.index].url,result.error?.code);
+        if (!opts.failed && !allTaskIds.length && results.every(r => !r.task_id && !r.draft_id)) throw result.error;
+        continue;
+      }
+      const src = slice[result.index];
       allTaskIds.push(tid);
       const fname =
         src?.filename ||
@@ -141,7 +167,8 @@ export async function submitDirectDownloads(
             return 'download';
           }
         })();
-      await recordSentTask({ task_id: tid, filename: fname, sent_at_ms: Date.now(), url: src?.url });
+      if (opts.attach) opts.attach(tid, result.filename || fname, !!result.draft_id);
+      else await recordSentTask({ task_id: tid, filename: fname, sent_at_ms: Date.now(), waiting: !!result.draft_id });
     }
   }
 

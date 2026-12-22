@@ -47,6 +47,7 @@ pub async fn handle_native_ws(
                 let supports = |name: &str| capabilities.iter().any(|c| c == name);
                 use pdm_ipc::WsEventPayload::*;
                 match ev {
+                    Ok(BroadcastEvent::BrowserRetry{connection,id,url}) if connection==connection_id && supports("download.draft")=>frames.push(event("draft.retry",serde_json::json!({"id":id,"url":url}))),
                     Ok(BroadcastEvent::RulesSync(payload)) => {
                         frames.push(serde_json::to_string(&NativeEvent {
                             id: None, kind: "rules.sync".into(), version: 1, payload,
@@ -56,14 +57,15 @@ pub async fn handle_native_ws(
                         if owner == profile && supports("media.resolve.updated") => {
                         frames.push(event("media.resolve.updated", view));
                     }
-                    Ok(BroadcastEvent::Durable { payload: SettingsUpdated { rev }, .. })
+                    Ok(BroadcastEvent::Durable { payload: SettingsUpdated { rev }, .. } | BroadcastEvent::Media(None,SettingsUpdated{rev}))
                         if supports("settings.updated") => {
                         let settings = app.get_settings().value;
                         frames.push(event("settings.updated", serde_json::json!({
                             "rev": rev, "locale": settings.locale,
-                            "media_preferences": settings.media_preferences,
+                            "media_preferences": settings.media_preferences,"confirm_downloads":settings.confirm_downloads,
                         })));
                     }
+                    Ok(BroadcastEvent::Media(Some(owner),DraftRemoved{id,confirmed})) if owner==profile && supports("download.draft")=>frames.push(event("draft.removed",serde_json::json!({"id":id,"confirmed":confirmed}))),
                     Ok(change) if supports("media.task.updated") => match change {
                         BroadcastEvent::Progress { task_id, .. } => { pending.insert(task_id); }
                         BroadcastEvent::Durable {
@@ -99,13 +101,19 @@ pub async fn handle_native_ws(
                     capabilities = hello.capabilities.iter()
                         .filter(|s| CAPABILITIES.contains(&s.as_str())).cloned().collect();
                 }
-                use NativeRequestBody::*;
+                let drafts=capabilities.iter().any(|s|s=="download.draft");
+            use NativeRequestBody::*;
                 // Handoffs preserve receive order. Probes and other jobs have a separate budget.
                 if matches!(req.body, Hello(_) | Ping(_) | RulesAck(_) | InterceptDownload(_)
                     | InterceptCommit(_) | InterceptAbort(_) | InterceptStatus(_) | MediaResolveCancel(_)) {
                     let reply = dispatch_native(&app, &supervisor, &ui_launcher, &mut profile_id,
-                        &connection_id, req).await;
+                        &connection_id, drafts,req).await;
+                    let sync_prefs=drafts && matches!(reply.body,NativeResponseBody::HelloResult(_));
                     frames.push(serde_json::to_string(&reply));
+                    if sync_prefs && capabilities.iter().any(|c|c=="settings.updated"){
+                        let settings=app.get_settings();
+                        frames.push(event("settings.updated",serde_json::json!({"rev":settings.rev,"locale":settings.value.locale,"media_preferences":settings.value.media_preferences,"confirm_downloads":settings.value.confirm_downloads})));
+                    }
                 } else if let Ok(permit) = permits.clone().try_acquire_owned() {
                     let app = app.clone();
                     let sup = supervisor.clone();
@@ -115,7 +123,7 @@ pub async fn handle_native_ws(
                     let tx = tx.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let response = dispatch_native(&app, &sup, &launcher, &mut profile, &connection, req).await;
+                        let response = dispatch_native(&app, &sup, &launcher, &mut profile, &connection,drafts, req).await;
                         let _ = tx.send(response).await;
                     });
                 } else {
@@ -139,6 +147,8 @@ pub async fn handle_native_ws(
     }
 }
 const CAPABILITIES: &[&str] = &[
+    "download.draft",
+    "download.confirm",
     "media.resolve.start",
     "media.resolve.status",
     "media.resolve.cancel",
@@ -185,6 +195,7 @@ async fn dispatch_native(
     ui_launcher: &Arc<dyn Fn(Option<String>, Option<String>) -> bool + Send + Sync>,
     profile_id: &mut Option<String>,
     connection_id: &str,
+    drafts: bool,
     req: NativeRequest,
 ) -> NativeResponse {
     let id = req.id.clone();
@@ -212,7 +223,16 @@ async fn dispatch_native(
         );
     }
 
+    let settings = app.get_settings().value;
+    let confirm = drafts && settings.confirm_downloads;
+    let profile = profile_id.clone().unwrap_or_default();
     match req.body {
+        NativeRequestBody::DraftRetried { task_id, success } => reply(
+            id,
+            app.browser_retried(connection_id, &profile, &task_id, success)
+                .map(|_| EmptyObject {}),
+            NativeResponseBody::DraftRetried,
+        ),
         NativeRequestBody::Hello(hello) => {
             let sync = app.rules_sync_snapshot();
             let status = ExtensionStatus {
@@ -273,7 +293,7 @@ async fn dispatch_native(
         }
         NativeRequestBody::InterceptCommit(h) => {
             let prof = profile_id.as_deref().unwrap_or("default");
-            match app.handoff_commit(prof, &h.capture_id) {
+            match app.commit_capture(prof, &h.capture_id, drafts && h.confirm != Some(false)) {
                 Ok(st) => NativeResponse {
                     id,
                     version: 1,
@@ -286,26 +306,16 @@ async fn dispatch_native(
                 },
             }
         }
-        NativeRequestBody::InterceptAbort(h) => {
-            let prof = profile_id.as_deref().unwrap_or("default");
-            NativeResponse {
-                id,
-                version: 1,
-                body: NativeResponseBody::InterceptAbortResult(
-                    app.handoff_abort(prof, &h.capture_id),
-                ),
-            }
-        }
-        NativeRequestBody::InterceptStatus(h) => {
-            let prof = profile_id.as_deref().unwrap_or("default");
-            NativeResponse {
-                id,
-                version: 1,
-                body: NativeResponseBody::InterceptStatusResult(
-                    app.handoff_status(prof, &h.capture_id),
-                ),
-            }
-        }
+        NativeRequestBody::InterceptAbort(h) => reply(
+            id,
+            app.handoff_abort(&profile, &h.capture_id),
+            NativeResponseBody::InterceptAbortResult,
+        ),
+        NativeRequestBody::InterceptStatus(h) => reply(
+            id,
+            app.handoff_status(&profile, &h.capture_id),
+            NativeResponseBody::InterceptStatusResult,
+        ),
         NativeRequestBody::MediaResolveStart(r) => reply(
             id,
             supervisor.start_resolution(r, profile_id.clone()),
@@ -322,14 +332,43 @@ async fn dispatch_native(
             NativeResponseBody::MediaResolveCancelResult,
         ),
         NativeRequestBody::MediaResolveDownload(r) => {
+            if confirm
+                && r.confirm != Some(false)
+                && !settings.media_preferences.auto_download_preferred
+            {
+                return reply(id, supervisor.draft_resolution(r, &profile), |d| {
+                    NativeResponseBody::MediaResolveDownloadResult(BrowserMediaResult {
+                        task_id: d.id.clone(),
+                        draft_id: Some(d.id),
+                    })
+                });
+            }
             reply(id, supervisor.download(r, profile_id.as_deref()), |row| {
                 NativeResponseBody::MediaResolveDownloadResult(BrowserMediaResult {
                     task_id: row.id,
+                    draft_id: None,
                 })
             })
         }
         NativeRequestBody::MediaTaskStatus(r) => {
-            if !app.owns_task(profile_id.as_deref().unwrap_or_default(), &r.task_id) {
+            let profile = profile_id.as_deref().unwrap_or_default();
+            if drafts {
+                match app.owns_draft(profile, &r.task_id) {
+                    Ok(true) => {
+                        return err_resp(
+                            id,
+                            "AWAITING_CONFIRMATION",
+                            "Download awaiting confirmation",
+                            true,
+                        );
+                    }
+                    Err(_) => {
+                        return err_resp(id, "STORAGE_ERROR", "Cannot read download status", true);
+                    }
+                    Ok(false) => {}
+                }
+            }
+            if !app.owns_task(profile, &r.task_id) {
                 return err_resp(id, "NOT_FOUND", "Unknown task", false);
             }
             reply(id, app.get_task_detail(&r.task_id), |d| {
@@ -405,8 +444,13 @@ async fn dispatch_native(
             };
             let filename = media.filename.or_else(|| {
                 media.page_title.map(|t| {
-                    let trimmed = t.trim();
-                    if trimmed.contains('.') {
+                    let title = t.replace(['/', '\\', ':'], "_");
+                    let trimmed = title.trim();
+                    if trimmed.rsplit_once('.').is_some_and(|(_, ext)| {
+                        crate::destination::EXTENSIONS[..2].iter().any(|(_, list)| {
+                            list.split_whitespace().any(|e| e.eq_ignore_ascii_case(ext))
+                        })
+                    }) {
                         trimmed.to_string()
                     } else {
                         format!("{trimmed}.{default_ext}")
@@ -432,6 +476,32 @@ async fn dispatch_native(
                 conflict: None,
                 sha256: None,
             };
+            if confirm
+                && media.confirm != Some(false)
+                && !settings.media_preferences.auto_download_preferred
+            {
+                let name = req.filename.clone();
+                let size = req
+                    .video_size
+                    .map(|s| s.saturating_add(req.audio_size.unwrap_or(0)));
+                return reply(
+                    id,
+                    app.save_draft(
+                        &profile,
+                        None,
+                        crate::state::DraftSource::Media(req, media.hint, media.tracks),
+                        name,
+                        None,
+                        size,
+                    ),
+                    |d| {
+                        NativeResponseBody::MediaDownloadResult(BrowserMediaResult {
+                            task_id: d.id.clone(),
+                            draft_id: Some(d.id),
+                        })
+                    },
+                );
+            }
             match app.submit_media_task(
                 req,
                 true,
@@ -442,6 +512,7 @@ async fn dispatch_native(
                     version: 1,
                     body: NativeResponseBody::MediaDownloadResult(BrowserMediaResult {
                         task_id: row.id,
+                        draft_id: None,
                     }),
                 },
                 Err(e) => NativeResponse {
@@ -486,11 +557,40 @@ async fn dispatch_native(
             }
             let start = batch.mode != Some(pdm_ipc::native::BrowserCreateMode::Configure);
             let mut task_ids = Vec::with_capacity(batch.items.len());
-            for item in batch.items {
+            let mut draft_ids = vec![];
+            let mut results = vec![];
+            for (index, item) in batch.items.into_iter().enumerate() {
+                if confirm
+                    && batch.confirm != Some(false)
+                    && batch.mode != Some(pdm_ipc::native::BrowserCreateMode::Quick)
+                    && let WireSource::Http { url, method, headers, post_body_base64 } = &item.source
+                    && !(settings.media_preferences.auto_download_preferred
+                        && *method != Some(pdm_ipc::WireHttpMethod::Post)
+                        && pdm_resolver::providers::generic::needs_resolution(url))
+                {
+                    let source = pdm_ipc::HttpSource {
+                        kind: Default::default(),
+                        url: url.clone(),
+                        method: *method,
+                        headers: headers.clone(),
+                        post_body_base64: post_body_base64.clone(),
+                    };
+                    match supervisor
+                        .draft_link(&profile, source, item.filename, item.page_title, item.incognito == Some(true))
+                        .await
+                    {
+                        Ok(d) => {
+                            results.push(serde_json::json!({"index":index,"draft_id":d.id,"filename":d.filename}));
+                            draft_ids.push(d.id);
+                        }
+                        Err(e) => results.push(serde_json::json!({"index":index,"error":e.error})),
+                    }
+                    continue;
+                }
                 let req = CreateTaskRequest {
                     chunk_sha256: vec![],
                     source: item.source,
-                    filename: item.filename.or(item.page_title),
+                    filename: item.filename,
                     directory: None,
                     category: None,
                     is_media: None,
@@ -502,24 +602,29 @@ async fn dispatch_native(
                     sha256: None,
                 };
                 match supervisor
-                    .create_auto(
-                        req,
-                        profile_id.as_deref(),
-                        format!("{id}-{}", task_ids.len()),
-                    )
+                    .create_auto(req, profile_id.as_deref(), format!("{id}-{index}"))
                     .await
                 {
-                    Ok(row) => task_ids.push(row.id),
-                    Err(e) => {
+                    Ok(row) => {
+                        if drafts {
+                            results.push(serde_json::json!({"index":index,"task_id":row.id,"filename":row.filename}));
+                        }
+                        task_ids.push(row.id);
+                    }
+                    Err(e) if drafts => {
+                        results.push(serde_json::json!({"index":index,"error":e.error}))
+                    }
+                    Err(e) if task_ids.is_empty() => {
                         return NativeResponse {
                             id,
                             version: 1,
                             body: NativeResponseBody::Error(*e.error),
                         };
                     }
+                    Err(_) => break,
                 }
             }
-            if !start {
+            if !start && !task_ids.is_empty() {
                 let first = task_ids.first().cloned();
                 let launcher = ui_launcher.clone();
                 tokio::task::spawn_blocking(move || launcher(Some("tasks".to_string()), first));
@@ -527,11 +632,17 @@ async fn dispatch_native(
             NativeResponse {
                 id,
                 version: 1,
-                body: NativeResponseBody::DownloadCreateResult(BrowserCreateResult { task_ids }),
+                body: NativeResponseBody::DownloadCreateResult(BrowserCreateResult {
+                    task_ids,
+                    draft_ids,
+                    results,
+                }),
             }
         }
         NativeRequestBody::UiOpen(open_req) => {
             let view = open_req.view.map(|v| match v {
+                pdm_ipc::native::BrowserUiView::Confirm => "confirm".into(),
+                pdm_ipc::native::BrowserUiView::Engines => "engines".into(),
                 pdm_ipc::native::BrowserUiView::Tasks => "tasks".to_string(),
                 pdm_ipc::native::BrowserUiView::Settings => "settings".to_string(),
             });

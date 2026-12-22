@@ -1,8 +1,10 @@
 import { getI18n } from './i18n';
-import { Component, StrictMode, type ReactNode } from 'react';
+import { Component, lazy, StrictMode, Suspense, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles/tokens.css';
-import { App } from './App';
+
+const App = lazy(() => import('./App').then(({ App }) => ({ default: App })));
+const DownloadConfirmDialog = lazy(() => import('./components/DownloadConfirmDialog').then(({ DownloadConfirmDialog }) => ({ default: DownloadConfirmDialog })));
 
 class StartupBoundary extends Component<{ children: ReactNode }> {
   state = { failed: false };
@@ -20,6 +22,10 @@ class StartupBoundary extends Component<{ children: ReactNode }> {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <StartupBoundary><App /></StartupBoundary>
+    <StartupBoundary>
+      <Suspense fallback={null}>
+        {new URLSearchParams(location.search).get('mode') === 'confirm' ? <DownloadConfirmDialog /> : <App />}
+      </Suspense>
+    </StartupBoundary>
   </StrictMode>,
 );

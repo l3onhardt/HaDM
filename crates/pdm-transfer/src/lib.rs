@@ -7,6 +7,12 @@
 //! Windows reclaims 100% of TLS/HTTP/Tokio heap pages.
 
 mod resolved;
+
+fn decode_body(data: Option<&str>) -> Result<Option<Bytes>, WireError> {
+    data.map(|encoded| BASE64_STD.decode(encoded).map(Bytes::from))
+        .transpose()
+        .map_err(|_| fault_to_wire(&Fault::new("VALIDATION_ERROR", "Invalid POST body", false)))
+}
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -562,14 +568,7 @@ impl TransferRuntime {
             }
         }
 
-        let body = match post_body_base64 {
-            Some(b64) => Some(Bytes::from(
-                BASE64_STD
-                    .decode(b64.as_bytes())
-                    .map_err(|e| fault_to_wire(&Fault::new("VALIDATION_ERROR", e.to_string(), false)))?,
-            )),
-            None => None,
-        };
+        let body = decode_body(post_body_base64)?;
         let meta = HttpRequestMeta {
             method: match method {
                 Some(WireHttpMethod::Post) => Method::POST,
@@ -883,7 +882,7 @@ where
                 }
 
                 match cmd {
-                    TransferCommand::Resolve { request_id, request, paths } => {
+                    TransferCommand::Resolve { request_id, request, paths, proxy } => {
                         let token = tokio_util::sync::CancellationToken::new();
                         resolving.lock().unwrap().insert(request_id.clone(), token.clone());
                         let active = resolving.clone();
@@ -891,7 +890,7 @@ where
                         let count = inflight_count.clone();
                         count.fetch_add(1, Ordering::SeqCst);
                         tokio::spawn(async move {
-                            let result = pdm_resolver::router::resolve(&request, &paths, &token, false)
+                            let result = pdm_resolver::router::resolve(&request, &paths, &token, false, proxy.as_ref())
                                 .await.map(Box::new);
                             active.lock().unwrap().remove(&request_id);
                             let _ = tx.send(TransferEvent::ResolveResult { request_id, result }).await;
@@ -1077,10 +1076,16 @@ where
                             continue;
                         };
                         let header_map = wire_headers_to_map(headers.as_deref());
-                        let body = post_body_base64
-                            .as_deref()
-                            .and_then(|b64| BASE64_STD.decode(b64.as_bytes()).ok())
-                            .map(Bytes::from);
+                        let body = match decode_body(post_body_base64.as_deref()) {
+                            Ok(body) => body,
+                            Err(error) => {
+                                let _ = ev_tx.send(TransferEvent::Finished {
+                                    owned: vec![], task_id, epoch, outcome: TransferOutcome::Failed,
+                                    final_path: None, output_bytes: None, error: Some(error),
+                                }).await;
+                                continue;
+                            }
+                        };
                         runtime.ctx_registry.set(
                             id_bytes,
                             HttpRequestMeta {
@@ -1341,8 +1346,8 @@ where
                                 biased;
                                 result = async {
                                     if let Some(src) = resolved {
-                                        match rt.stack_for(from_browser, http3_enabled, tls_profile, proxy, ffmpeg_path) {
-                                            Ok(stack) => resolved::execute(&rt, &stack, &exec_desc, cx, src, tool_paths, container_hint).await,
+                                        match rt.stack_for(from_browser, http3_enabled, tls_profile, proxy.clone(), ffmpeg_path) {
+                                            Ok(stack) => resolved::execute(&rt, &stack, &exec_desc, cx, src, tool_paths, container_hint, proxy.as_ref()).await,
                                             Err(e) => Err(e),
                                         }
                                     } else if is_mock {
@@ -1607,6 +1612,12 @@ pub async fn run_mock_transfer_test(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_post_body_never_becomes_an_empty_request() {
+        assert!(super::decode_body(Some("%%%")).is_err());
+        assert_eq!(super::decode_body(Some("aGk=")).unwrap().as_deref(), Some(b"hi".as_slice()));
+        assert!(super::decode_body(None).unwrap().is_none());
+    }
     use super::*;
     use pdm_core::decode_segment_map;
 

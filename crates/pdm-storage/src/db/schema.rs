@@ -8,7 +8,7 @@ use super::DbError;
 use super::dpapi::{protect_envelope, purpose};
 
 /// Highest SQLite schema version supported by this binary.
-pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 4;
+pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 5;
 
 /// Additive v1 -> v2 migration adding Phase 4 BitTorrent transfer/privacy/sequential columns
 /// and Phase 3 typed settings columns (`http3_enabled`, `tls_profile`, `launch_at_startup`).
@@ -369,6 +369,20 @@ pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<u32, DbE
             DROP INDEX IF EXISTS task_queue;
             CREATE INDEX task_queue ON tasks(priority DESC, queue_pos, created_ms, id) WHERE status='queued';")?;
         tx.pragma_update(None, "user_version", 4u32)?;
+        tx.commit()?;
+    }
+    if current < 5 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE download_drafts (
+          id TEXT PRIMARY KEY, rev INTEGER NOT NULL, origin TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state='pending'), profile_id TEXT NOT NULL,
+          source_dpapi BLOB NOT NULL, headers_dpapi BLOB, metadata_json TEXT NOT NULL,
+          created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX drafts_expiry ON download_drafts(expires_ms);",
+        )?;
+        tx.pragma_update(None, "user_version", 5u32)?;
         tx.commit()?;
     }
     verify_integrity(conn)?;

@@ -122,7 +122,38 @@ async fn detect(name: &str, custom: Option<&String>) -> ToolStatus {
 pub async fn ffmpeg_path(paths: &ToolPaths) -> Option<String> {
     detect("ffmpeg", paths.ffmpeg_path.as_ref()).await.path
 }
+struct StatusEntry {
+    versions: [Value; 5],
+    checked: std::time::Instant,
+    status: ToolsStatus,
+}
+static STATUS: std::sync::LazyLock<
+    tokio::sync::Mutex<std::collections::HashMap<ToolPaths, StatusEntry>>,
+> = std::sync::LazyLock::new(Default::default);
+
 pub async fn status(paths: &ToolPaths) -> ToolsStatus {
+    let mut cache = STATUS.lock().await;
+    let bin = root().join("bin");
+    let versions =
+        ["yt-dlp", "ffmpeg", "ffprobe", "deno", "node"].map(|name| pointer(&bin.join(name)));
+    cache.retain(|_, entry| {
+        entry.checked.elapsed() < Duration::from_secs(60) && entry.versions == versions
+    });
+    if let Some(entry) = cache.get(paths) {
+        return entry.status.clone();
+    }
+    let status = detect_status(paths).await;
+    cache.insert(
+        paths.clone(),
+        StatusEntry {
+            versions,
+            checked: std::time::Instant::now(),
+            status: status.clone(),
+        },
+    );
+    status
+}
+async fn detect_status(paths: &ToolPaths) -> ToolsStatus {
     let sibling = paths.ffmpeg_path.as_ref().map(|p| {
         Path::new(p)
             .with_file_name("ffprobe.exe")
@@ -177,8 +208,12 @@ pub async fn status(paths: &ToolPaths) -> ToolsStatus {
         ejs_available,
     }
 }
-async fn download(url: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut resp = reqwest::Client::builder()
+async fn download(
+    url: &str,
+    limit: usize,
+    config: Option<&pdm_ipc::ProxyConfig>,
+) -> Result<Vec<u8>> {
+    let mut resp = crate::proxy::client(config)
         .https_only(true)
         .user_agent("PDM/1.0")
         .timeout(Duration::from_secs(240))
@@ -232,10 +267,11 @@ struct Release {
     digest: String,
     zip: bool,
 }
-async fn node_release() -> Result<Release> {
-    let index: Value =
-        serde_json::from_slice(&download("https://nodejs.org/dist/index.json", 4 << 20).await?)
-            .map_err(failed)?;
+async fn node_release(config: Option<&pdm_ipc::ProxyConfig>) -> Result<Release> {
+    let index: Value = serde_json::from_slice(
+        &download("https://nodejs.org/dist/index.json", 4 << 20, config).await?,
+    )
+    .map_err(failed)?;
     let tag = index
         .as_array()
         .and_then(|versions| versions.iter().find(|v| v["lts"].is_string()))
@@ -244,7 +280,7 @@ async fn node_release() -> Result<Release> {
         .ok_or_else(|| error("TOOL_INVALID_VERSION"))?;
     let base = format!("https://nodejs.org/dist/{tag}");
     let filename = format!("node-{tag}-win-x64.zip");
-    let sums = download(&format!("{base}/SHASUMS256.txt"), 1 << 20).await?;
+    let sums = download(&format!("{base}/SHASUMS256.txt"), 1 << 20, config).await?;
     let digest = std::str::from_utf8(&sums)
         .map_err(failed)?
         .lines()
@@ -268,19 +304,17 @@ fn matches_asset(name: &str, asset: &str) -> bool {
             && name.ends_with("-win64-gpl.zip"))
 }
 
-async fn github_release(tool: &str) -> Result<Release> {
+async fn github_release(tool: &str, config: Option<&pdm_ipc::ProxyConfig>) -> Result<Release> {
     let (repo, asset) = match tool {
         "yt-dlp" => ("yt-dlp/yt-dlp", "yt-dlp.exe"),
         "deno" => ("denoland/deno", "deno-x86_64-pc-windows-msvc.zip"),
-        "ffmpeg" | "ffprobe" => (
-            "FFmpeg-Builds/FFmpeg-Builds",
-            "ffmpeg-master-latest-win64-gpl.zip",
-        ),
+        "ffmpeg" | "ffprobe" => ("BtbN/FFmpeg-Builds", "ffmpeg-master-latest-win64-gpl.zip"),
         _ => return Err(error("UNSUPPORTED_TOOL")),
     };
     let release = download(
         &format!("https://api.github.com/repos/{repo}/releases/latest"),
         4 << 20,
+        config,
     )
     .await?;
     let release: Value = serde_json::from_slice(&release).map_err(failed)?;
@@ -310,7 +344,7 @@ async fn github_release(tool: &str) -> Result<Release> {
         zip: asset.ends_with(".zip"),
     })
 }
-pub async fn install_tool(tool: &str) -> Result<()> {
+pub async fn install_tool(tool: &str, config: Option<&pdm_ipc::ProxyConfig>) -> Result<()> {
     let _lock = INSTALL.lock().await;
     let Release {
         tag,
@@ -318,11 +352,11 @@ pub async fn install_tool(tool: &str) -> Result<()> {
         digest,
         zip,
     } = if tool == "node" {
-        node_release().await?
+        node_release(config).await?
     } else {
-        github_release(tool).await?
+        github_release(tool, config).await?
     };
-    let data = download(&url, 350 << 20).await?;
+    let data = download(&url, 350 << 20, config).await?;
     if hex::encode(Sha256::digest(&data)) != digest {
         return Err(error("TOOL_DIGEST_MISMATCH"));
     }
@@ -344,6 +378,7 @@ pub async fn install_tool(tool: &str) -> Result<()> {
     } else {
         stage_executable(&dir, &ver, tool, data).await?;
     }
+    STATUS.lock().await.clear();
     let old = pointer(&dir);
     if old["current"] == ver {
         return Ok(());
@@ -369,7 +404,9 @@ pub async fn rollback(tool: &str) -> Result<()> {
         return Err(error("UNSUPPORTED_TOOL"));
     }
     let dir = root().join("bin").join(tool);
-    rollback_in(&dir, tool).await
+    let result = rollback_in(&dir, tool).await;
+    STATUS.lock().await.clear();
+    result
 }
 async fn rollback_in(dir: &Path, tool: &str) -> Result<()> {
     let old = pointer(dir);

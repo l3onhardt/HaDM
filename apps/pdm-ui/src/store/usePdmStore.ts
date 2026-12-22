@@ -715,8 +715,10 @@ export function usePdmStore() {
           if (ACTIVE_STATUSES.has(target.status)) {
             target = await daemonClient.cancelTask(target.id, target.rev);
             acceptRows([target]);
-            await new Promise((resolve) => window.setTimeout(resolve, 180));
-            target = currentRows.current.get(target.id) ?? target;
+            for (let attempt = 0; target.status === 'pausing' && attempt < 60; attempt++) {
+              await new Promise(resolve => window.setTimeout(resolve, 200));
+              target = (await daemonClient.getTaskDetail(target.id)).task;
+            }
           }
           await daemonClient.deleteTask(target.id, target.rev, deleteFile);
           okCount += 1;

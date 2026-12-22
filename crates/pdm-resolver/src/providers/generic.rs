@@ -98,6 +98,13 @@ pub fn classify(raw: &str) -> Route {
 pub fn is_page(raw: &str) -> bool {
     matches!(classify(raw), Route::Bilibili | Route::Youtube | Route::Web)
 }
+pub fn needs_resolution(raw: &str) -> bool {
+    matches!(
+        classify(raw),
+        Route::Bilibili | Route::Youtube | Route::Web | Route::Hls | Route::Dash
+    )
+}
+
 pub fn direct(req: &StartMediaResolutionRequest, route: Route) -> Result<MediaPlan> {
     let url = Url::parse(&req.url).map_err(crate::failed)?;
     if route == Route::Torrent {
@@ -113,7 +120,10 @@ pub fn direct(req: &StartMediaResolutionRequest, route: Route) -> Result<MediaPl
         id: format!("{}{}", url.host_str().unwrap_or_default(), url.path()),
         part: None,
     };
-    plan.summary.metadata.title = title.into();
+    plan.summary.metadata.title = title
+        .rsplit_once('.')
+        .map_or(title, |(stem, _)| stem)
+        .into();
     plan.requests.insert(
         "original".into(),
         TrackRequestSpec {

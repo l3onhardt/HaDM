@@ -129,21 +129,14 @@ pub fn resolve_category(
             return WireCategory::Archives;
         }
     }
-    match ext.as_deref() {
-        Some("mp4" | "mkv" | "webm" | "mov" | "avi" | "m3u8" | "mpd" | "ts") => WireCategory::Video,
-        Some("mp3" | "m4a" | "flac" | "wav" | "ogg" | "opus" | "aac") => WireCategory::Audio,
-        Some("zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "zst" | "bz2") => WireCategory::Archives,
-        Some("exe" | "msi" | "msix" | "dmg" | "deb" | "rpm" | "apk" | "iso") => {
-            WireCategory::Software
-        }
-        Some("pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "epub") => {
-            WireCategory::Documents
-        }
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "bmp") => {
-            WireCategory::Images
-        }
-        _ => WireCategory::Other,
-    }
+    crate::destination::EXTENSIONS
+        .iter()
+        .find(|(_, list)| {
+            ext.as_ref()
+                .is_some_and(|e| list.split_whitespace().any(|x| x == e))
+        })
+        .map(|(c, _)| *c)
+        .unwrap_or(WireCategory::Other)
 }
 
 /// Resolves the active speed limit from manual limit + local-time schedules (lowest wins).
@@ -255,7 +248,14 @@ pub fn sanitize_filename(raw: &str) -> String {
         cleaned.insert(0, '_');
     }
     if cleaned.len() > 200 {
-        cleaned.truncate(200);
+        let suffix = cleaned
+            .rfind('.')
+            .filter(|&i| i > 0 && cleaned.len() - i <= 196)
+            .map(|i| cleaned[i..].to_owned())
+            .unwrap_or_default();
+        cleaned.truncate(cleaned.floor_char_boundary(200 - suffix.len()));
+        cleaned.truncate(cleaned.trim_end_matches(['.', ' ']).len());
+        cleaned.push_str(&suffix);
     }
     cleaned
 }
@@ -334,6 +334,11 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chinese_title_keeps_extension() {
+        let result = sanitize_filename(&format!("{}.mp4", "中文标题🎵".repeat(60)));
+        assert!(result.len() <= 200 && result.ends_with(".mp4"));
+    }
     #[test]
     fn filename_sanitization_strips_reserved_and_ads() {
         assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");

@@ -7,12 +7,12 @@
 <a id="install"></a>
 ## Install and verify
 
-Download `HaDM-1.1.3-Setup-x64.exe` and the matching `.sha256` file from [v1.1.3](https://github.com/l3onhardt/HaDM/releases/tag/v1.1.3). GitHub’s Source code archives are for developers. Windows may display an unknown publisher prompt because this installer is unsigned.
+Download `HaDM-1.2.0-Setup-x64.exe` and the matching `.sha256` file from [v1.2.0](https://github.com/l3onhardt/HaDM/releases/tag/v1.2.0). GitHub’s Source code archives are for developers. Windows may display an unknown publisher prompt because this installer is unsigned.
 
 Open PowerShell in the folder containing both files. A result of `True` means the file matches the published digest. If you get `False`, download both files again and check that their versions match.
 
 ```powershell
-$file = 'HaDM-1.1.3-Setup-x64.exe'
+$file = 'HaDM-1.2.0-Setup-x64.exe'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw).Trim() -split '\s+')[0]
 (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $expected
 ```

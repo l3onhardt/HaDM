@@ -285,7 +285,7 @@ pub async fn handle_events_ws(socket: WebSocket, app: Arc<DaemonApp>) {
                         let ev=WsEvent{v:1,sub:current_sub_gen,n:frame_n,seq:None,catalog_rev:None,body};
                         if send_event(&mut sender,&ev).await.is_err(){break;}
                     }
-                    Ok(BroadcastEvent::RulesSync(_)) => {}
+                    Ok(BroadcastEvent::RulesSync(_) | BroadcastEvent::BrowserRetry{..} | BroadcastEvent::BrowserStarted(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // Resync cleanly via 4003
                         let _ = sender.send(Message::Close(Some(CloseFrame {

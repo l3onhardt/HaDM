@@ -329,6 +329,7 @@ export interface MediaPlanSummary {
   subtitles: { id: string; language: string; format: string; automatic: boolean }[];
 }
 export interface MediaResolution {
+  recommended_variant_id?: string; expires_ms?: number;
   resolution_id: string;
   revision: number;
   status: 'resolving' | 'ready' | 'failed' | 'canceled';
@@ -336,11 +337,13 @@ export interface MediaResolution {
   error: ApiError | null;
 }
 export interface StartMediaResolutionRequest {
+  force_refresh?: boolean;
   url: string;
   headers?: HttpHeaders;
   captured?: unknown;
 }
 export interface CreateResolvedDownloadRequest {
+  category?: TaskCategory;
   resolution_id: string;
   revision: number;
   variant_id: string;
@@ -404,7 +407,32 @@ export interface AppUpdateStatus {
   error?: ApiError;
 }
 
+export type CategoryDirectory = { mode: 'inherit' } | { mode: 'subdirectory'; name: string } | { mode: 'absolute'; path: string };
+export type Routing = { enabled: boolean; directories: Partial<Record<TaskCategory, CategoryDirectory>> };
+export interface Rules {
+  categories: { match: { site?: string; mime?: string; extension?: string }; category: TaskCategory }[];
+  hosts: { site: string; max_connections: number }[];
+  interception: unknown;
+  schedules: unknown[];
+}
+export interface DestinationInput {
+  url?: string; filename: string; category?: TaskCategory; directory?: string; mime?: string | null; is_media?: boolean;
+  rules?: Rules; routing?: Routing; root?: string;
+}
+export interface Preview {
+  destination: { category: TaskCategory; directory: string; filename: string; max_connections?: number | null };
+  extensions: [TaskCategory, string][]; free_bytes: number | null;
+}
+export interface DownloadDraft {
+  id: string; rev: number; filename: string; host: string; mime: string | null; size_bytes: number | null;
+  resumable: boolean | null; category: TaskCategory; directory: string; free_bytes: number | null;
+  max_connections: number; is_media: boolean; browser_retry: boolean; plan: MediaPlanSummary | null;
+  variant_id?: string; audio_id?: string; container?: MediaContainer;
+}
 export interface Settings {
+  category_routing?: Routing;
+  confirm_downloads?: boolean;
+  notify_on_complete?: boolean;
   auto_check_updates?: boolean;
   locale: Locale;
   clipboard_mode: 'off' | 'smart' | 'background';
@@ -460,6 +488,8 @@ export interface CreateMediaPayload {
 }
 
 export type WsEvent =
+  | { type: 'draft.created' | 'draft.updated'; payload: DownloadDraft }
+  | { type: 'draft.removed'; payload: { id: string; confirmed: boolean } }
   | { type: 'update.status'; payload: AppUpdateStatus }
   | { type: 'media.resolve.updated'; payload: MediaResolution }
   | { type: 'tools.updated'; payload: ToolsStatus }

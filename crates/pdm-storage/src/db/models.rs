@@ -516,3 +516,14 @@ pub struct RecoveryReport {
     pub prepared_handoffs: Vec<HandoffRecord>,
     pub cleared_segment_leases: usize,
 }
+
+pub struct DraftRecord {
+    pub id: String,
+    pub origin: String,
+    pub profile: String,
+    pub source: SecretBytes,
+    pub headers: Option<SecretBytes>,
+    pub metadata: String,
+    pub now: i64,
+    pub expires: i64,
+}

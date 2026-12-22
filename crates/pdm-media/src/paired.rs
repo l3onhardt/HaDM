@@ -310,9 +310,19 @@ struct TrackTransport {
 impl HttpTransport for TrackTransport {
     fn execute(&self, request: HttpRequest) -> pdm_core::Op<'_, pdm_net::HttpResponse> {
         Box::pin(async move {
-            let mut response = self.inner.execute(request.clone()).await?;
+            let mut response = self.inner.execute(request.clone()).await;
             for backup in &self.backups {
-                if !matches!(response.status.as_u16(), 403 | 410 | 500..=599) {
+                let retry = match &response {
+                    Ok(r) => matches!(r.status.as_u16(), 403 | 408 | 410 | 429 | 500..=599),
+                    Err(e) => {
+                        e.retryable
+                            || matches!(
+                                e.code.as_str(),
+                                "NETWORK_TIMEOUT" | "DNS_FAILED" | "CONNECTION_RESET"
+                            )
+                    }
+                };
+                if !retry {
                     break;
                 }
                 let mut next = request.clone();
@@ -327,11 +337,9 @@ impl HttpTransport for TrackTransport {
                     next.headers.remove(http::header::COOKIE);
                     next.headers.remove(http::header::AUTHORIZATION);
                 }
-                if let Ok(other) = self.inner.execute(next).await {
-                    response = other;
-                }
+                response = self.inner.execute(next).await;
             }
-            Ok(response)
+            response
         })
     }
 }

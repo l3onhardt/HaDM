@@ -31,7 +31,7 @@ function notify(text: string) {
 async function run(msg: ContentToSwMessage) {
   const response = await send(msg);
   if (!response?.ok || response.launched === false) notify(errorText(response?.error));
-  else notify(response.task_id ? '✓ ' + t('downloading') : '');
+  else notify(response.draft_id ? t('waiting') : response.task_id ? '✓ ' + t('downloading') : '');
   return response;
 }
 async function download(choice: Choice) {
@@ -72,6 +72,13 @@ function stream(view?: SessionView, item?: SafeMediaItem) {
     card.append(element('small', errorText(view?.error || view?.result?.error?.code || 'NO_FORMAT')),
       button(t('retry'), () => void run({ type: 'resolve.start', tabId: state.tabId, frameId: view?.frameId, retry: true })));
   }
+  const code = view?.error || view?.result?.error?.code || '';
+  const low = view?.result?.plan?.identity.provider === 'bilibili' && (best?.height ?? 0) <= 720;
+  if (low || /AUTH|RATE_LIMIT|LOGIN/.test(code)) {
+    if (low) card.append(element('small', t('lowQuality')));
+    card.append(button(t('retryLogin'), () => void run({ type: 'resolve.start', tabId: state.tabId, frameId: view?.frameId, retry: true, cookies: true })));
+  }
+  if (/MISSING|UNAVAILABLE/.test(code)) card.append(button(t('getTools'), () => void run({ type: 'ui.open_pdm', view: 'engines' })));
   el('media-list').append(card);
 }
 function renderMedia() {
@@ -101,7 +108,9 @@ function renderTasks() {
       row.append(bar, element('small', t(task.status) + ' · ' + (task.error ? errorText(task.error) : detail)));
       row.append(button(t('folder'), () => void run({ type: 'task.reveal', task_id: task.id })));
     }
-    row.append(button(t('open'), () => void run({ type: 'ui.open_pdm', task_id: rec.task_id })));
+    const waiting = !task && rec.waiting;
+    if (waiting) row.append(element('small', t('waiting')));
+    row.append(button(t('open'), () => void run({ type: 'ui.open_pdm', view: waiting ? 'confirm' : 'tasks', task_id: rec.task_id })));
     list.append(row);
   }
 }
@@ -179,7 +188,7 @@ for (const filter of ['all', 'audio']) {
   };
 }
 chrome.runtime.onMessage.addListener(msg => {
-  if (!state || msg.tabId !== state.tabId) return;
+  if (!state || (msg.type === 'popup.media_updated' && msg.tabId !== state.tabId)) return;
   if (msg.type === 'popup.media_updated') {
     Object.assign(state, msg);
     render();
@@ -187,7 +196,7 @@ chrome.runtime.onMessage.addListener(msg => {
     state.sentTasks = msg.sentTasks;
     renderTasks();
   } else if (msg.type === 'sw.started') {
-    state.sentTasks.unshift({ task_id: msg.id, filename: msg.filename, sent_at_ms: Date.now() });
+    state.sentTasks.unshift({ task_id: msg.id, filename: msg.filename, waiting: msg.waiting, sent_at_ms: Date.now() });
     renderTasks();
   } else if (msg.type === 'sw.task') {
     state.tasks = [msg.task, ...state.tasks.filter(x => x.id !== msg.task.id)];

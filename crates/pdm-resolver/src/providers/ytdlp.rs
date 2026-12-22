@@ -40,22 +40,44 @@ pub fn command(tools: &ToolsStatus, remote: bool) -> Result<Command> {
     ]);
     Ok(cmd)
 }
+#[test]
+fn status_codes_require_context() {
+    assert_eq!(
+        classify("[youtube] ID403X429: video unavailable"),
+        "RESOLVE_FAILED"
+    );
+    assert_eq!(
+        classify("HTTP Error 429: Too Many Requests"),
+        "RATE_LIMITED"
+    );
+}
 pub fn classify(stderr: &str) -> &'static str {
     let s = stderr.to_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| s.contains(k));
-    if has(&["429", "too many requests", "rate limit"]) {
+    if has(&[
+        "http error 429",
+        "http 429",
+        "too many requests",
+        "rate limit",
+    ]) {
         "RATE_LIMITED"
     } else if has(&["drm", "encrypted"]) {
         "UNSUPPORTED_ENCRYPTION"
     } else if has(&[
-        "401",
+        "http error 401",
+        "http 401",
         "sign in",
         "login required",
         "cookies are no longer valid",
         "private video",
     ]) {
         "AUTH_EXPIRED"
-    } else if has(&["403", "410", "url expired"]) {
+    } else if has(&[
+        "http error 403",
+        "http 403",
+        "http error 410",
+        "url expired",
+    ]) {
         "MEDIA_URL_EXPIRED"
     } else if has(&["timed out", "connection timeout"]) {
         "RESOLVE_TIMEOUT"
@@ -75,22 +97,22 @@ pub async fn resolve(
     req: &StartMediaResolutionRequest,
     tools: &ToolsStatus,
     cancel: &CancellationToken,
+    proxy: Option<&str>,
 ) -> Result<MediaPlan> {
-    let cookie = req
-        .headers
-        .as_ref()
-        .and_then(|h| h.cookie.as_deref())
-        .map(|s| CookieFile::new(&req.url, s))
-        .transpose()
-        .map_err(failed)?;
+    let cookie = CookieFile::for_page(
+        &req.url,
+        req.headers.as_ref().and_then(|h| h.cookie.as_deref()),
+    )
+    .map_err(failed)?;
     let mut remote = true;
     for attempt in 0..2 {
         let mut cmd = command(tools, remote)?;
+        cmd.args(["--proxy", proxy.unwrap_or("")]);
         if let Some(c) = &cookie {
             c.apply(&mut cmd);
         }
         cmd.args(["--simulate", "--dump-single-json", "--", &req.url]);
-        let out = process::run(&mut cmd, cancel, Duration::from_secs(30), None).await?;
+        let out = process::run(&mut cmd, cancel, Duration::from_secs(45), None).await?;
         if out.ok {
             let json = serde_json::from_slice(&out.stdout).map_err(|e: serde_json::Error| {
                 let mut err = failed(());
@@ -107,19 +129,19 @@ pub async fn resolve(
             continue;
         }
         let mut err = error(classify(&out.stderr));
-        let reason = if out.stderr.contains("video is unavailable") {
-            "video_unavailable"
-        } else if out.stderr.contains("Unsupported URL") {
-            "unsupported_url"
-        } else if out.stderr.contains("Unable to download") {
-            "network_error"
-        } else if out.stderr.contains("Traceback") {
-            "extractor_exception"
-        } else if out.stderr.contains("ERROR:") {
-            "extractor_error"
-        } else {
-            "process_failed"
+        let lower = out.stderr.to_ascii_lowercase();
+        let reason = match err.code.as_str() {
+            "AUTH_EXPIRED" => "Sign in to this site and retry with browser cookies",
+            "RESOLVER_RUNTIME_MISSING" => "JavaScript runtime or challenge solver unavailable",
+            "RATE_LIMITED" => "Site rate limit reached. Retry later",
+            "MEDIA_URL_EXPIRED" => "Media link expired or access was denied",
+            "RESOLVE_TIMEOUT" => "Media request timed out",
+            _ if lower.contains("proxy") => "Cannot connect to the configured proxy",
+            _ if lower.contains("unavailable") => "Video unavailable",
+            _ if lower.contains("unsupported url") => "Unsupported URL",
+            _ => "Media extraction failed. Check site access and extractor version",
         };
+        err.message = reason.into();
         err.details.reason = Some(reason.into());
         return Err(err);
     }

@@ -14,7 +14,7 @@ pwsh -File scripts/build-installer.ps1
 
 The script checks SHA-256 hashes for the Inno Setup package and Simplified Chinese translation, verifies the Microsoft signature on the WebView2 bootstrapper and caches tools under `target/`. The UI and extension use separate pnpm lockfiles. The Rust workspace and Tauri application each have their own Cargo lockfile.
 
-Look for `HaDM-1.1.3-Setup-x64.exe` and its `.exe.sha256` in `dist/`. Pass `-PrepareToolsOnly` to provision just the packaging tools. Packaging stages files separately and leaves installation to you.
+Look for `HaDM-1.2.0-Setup-x64.exe` and its `.exe.sha256` in `dist/`. Pass `-PrepareToolsOnly` to provision just the packaging tools. Packaging stages files separately and leaves installation to you.
 
 ## Run and debug
 

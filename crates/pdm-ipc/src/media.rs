@@ -19,8 +19,8 @@ pub enum ClipboardMode {
     Background,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolPaths {
     pub yt_dlp_path: Option<String>,
     pub ffmpeg_path: Option<String>,
@@ -29,7 +29,7 @@ pub struct ToolPaths {
     pub node_path: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MediaPreferences {
     pub quality_preset: String,
     pub max_height: Option<u32>,
@@ -186,6 +186,10 @@ pub struct ResolvedSource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartMediaResolutionRequest {
+    #[serde(default)]
+    pub force_refresh: bool,
+    #[serde(default)]
+    pub page_title: Option<String>,
     pub url: String,
     #[serde(default)]
     pub headers: Option<WireHeaders>,
@@ -204,6 +208,8 @@ pub enum MediaResolutionStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaResolution {
+    pub expires_ms: Option<u64>,
+    pub recommended_variant_id: Option<String>,
     pub resolution_id: String,
     pub revision: u64,
     pub status: MediaResolutionStatus,
@@ -213,6 +219,10 @@ pub struct MediaResolution {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateResolvedDownloadRequest {
+    #[serde(default)]
+    pub confirm: Option<bool>,
+    #[serde(default)]
+    pub category: Option<crate::WireCategory>,
     pub resolution_id: String,
     pub revision: u64,
     pub variant_id: String,

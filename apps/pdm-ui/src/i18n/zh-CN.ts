@@ -64,7 +64,7 @@ export const zhCN = {
   images: "图片",
   other: "其他",
   settings: "设置",
-  rules: "下载与限速",
+  rules: "规则",
   collapse: "收起侧边栏",
   expand: "展开侧边栏",
   search: "搜索任务或粘贴链接",

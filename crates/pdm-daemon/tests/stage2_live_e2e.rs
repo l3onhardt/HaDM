@@ -686,7 +686,7 @@ video_720p.m3u8
         let media = detail.media.unwrap();
         assert!(!media.manifest.tracks.is_empty());
         assert!(media.counts.iter().any(|c| c.completed > 0));
-        let out_path = dl_dir.join("clip.mp4");
+        let out_path = dl_dir.join("视频").join("clip.mp4");
         let meta = std::fs::metadata(&out_path).expect("muxed clip.mp4 exists");
         assert!(meta.len() > 0, "muxed clip.mp4 must be non-empty");
     }
@@ -903,8 +903,11 @@ async fn live_paired_and_progressive_media_routing_end_to_end() {
         }
     }
     assert!(prog_done, "progressive media task must complete");
-    let disk_prog = std::fs::read(dl_dir.join("progressive-clip.mp4")).unwrap();
-    assert_eq!(hex::encode(Sha256::digest(&disk_prog)), expected_prog_sha256);
+    let disk_prog = std::fs::read(dl_dir.join("视频").join("progressive-clip.mp4")).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&disk_prog)),
+        expected_prog_sha256
+    );
 
     // 2. If ffmpeg is available on PATH, generate real separated H.264 fMP4 + AAC fMP4 and run
     // live paired download + pure-Rust RustFmp4 mux through pdm-daemon -> pdm-transfer -> pdm-media!
@@ -1049,8 +1052,11 @@ async fn live_paired_and_progressive_media_routing_end_to_end() {
                 _ => break,
             }
         }
-        assert!(paired_done, "live paired video+audio download + mux must complete");
-        let out_meta = std::fs::metadata(dl_dir.join("youtube-paired.mp4"))
+        assert!(
+            paired_done,
+            "live paired video+audio download + mux must complete"
+        );
+        let out_meta = std::fs::metadata(dl_dir.join("视频").join("youtube-paired.mp4"))
             .expect("muxed youtube-paired.mp4 must exist");
         assert!(out_meta.len() > 0, "muxed youtube-paired.mp4 must be non-empty");
     }

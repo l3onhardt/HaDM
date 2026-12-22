@@ -15,6 +15,11 @@ export const messages = {
   hide: ['隐藏此按钮', 'Hide button'], thisVideo: ['当前视频', 'This video'], thisSite: ['此站点', 'This site'],
   everywhere: ['所有站点', 'All sites'], hidden: ['已隐藏下载按钮', 'Download button hidden'], undo: ['撤销', 'Undo'],
   close: ['关闭', 'Close'], quality: ['画质', 'Quality'], sending: ['正在提交…', 'Sending…'],
+  waitingBadge: ['待确认', 'WAIT'],
+  waiting: ['已发送到哈DM · 等待确认', 'Sent to HaDM · Waiting for confirmation'],
+  retryLogin: ['使用当前网站登录态重试', 'Retry with site cookies'],
+  getTools: ['打开哈DM一键补齐组件', 'Install missing tools in HaDM'],
+  lowQuality: ['登录后可能有更高清晰度', 'Sign in for higher quality'],
   downloading: ['正在下载', 'Downloading'], remaining: ['剩余', 'Remaining'], completed: ['下载完成', 'Download complete'],
   queued: ['排队中', 'Queued'], probing: ['正在检查', 'Checking'], running: ['正在下载', 'Downloading'],
   pausing: ['正在暂停', 'Pausing'], paused: ['已暂停', 'Paused'], verifying: ['正在校验', 'Verifying'],
@@ -67,7 +72,7 @@ export function errorKey(code = ''): MessageKey {
   if (/AUTH|LOGIN|COOKIE|SIGN_IN/.test(code)) return 'authHelp';
   if (/DRM|ENCRYPT|PROTECTED/.test(code)) return 'drmHelp';
   if (/FFMPEG|MUXER/.test(code)) return 'ffmpegHelp';
-  if (/JS_RUNTIME|DENO|EJS/.test(code)) return 'runtimeHelp';
+  if (/JS_RUNTIME|RESOLVER_RUNTIME|DENO|EJS/.test(code)) return 'runtimeHelp';
   if (/RESOLVER_MISSING|RESOLVER_UNAVAILABLE|YTDLP|YT_DLP/.test(code)) return 'toolHelp';
   if (/STALE|EXPIRED|REVISION|RESOLUTION_NOT_FOUND/.test(code)) return 'stale';
   if (/UNSUPPORTED|NO_FORMAT|NO_VARIANT|NO_MEDIA/.test(code)) return 'unsupported';

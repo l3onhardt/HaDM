@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod browser_integration;
+pub mod destination;
 pub mod native_ws;
 pub mod rules_engine;
 pub mod state;
@@ -46,6 +47,10 @@ pub struct DaemonConfig {
 /// `WS_EX_TOOLWINDOW` popovers). Returns `true` if a live main window was found and restored.
 #[cfg(windows)]
 pub fn focus_existing_pdm_ui_window() -> bool {
+    focus_window(false)
+}
+#[cfg(windows)]
+fn focus_window(confirm: bool) -> bool {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::ptr::null_mut;
 
@@ -55,10 +60,14 @@ pub fn focus_existing_pdm_ui_window() -> bool {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW,
-        GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible,
-        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, WS_EX_TOOLWINDOW,
+        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindowAsync, WS_EX_TOOLWINDOW,
     };
 
+    struct Target {
+        hwnd: HWND,
+        confirm: bool,
+    }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -91,33 +100,43 @@ pub fn focus_existing_pdm_ui_window() -> bool {
                 return 1;
             }
 
-            // Verify this is the main top-level window (titled "PDM", non-empty title)
-            let mut title_buf = [0u16; 64];
-            let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-            if title_len <= 0 {
+            let target = &mut *(lparam as *mut Target);
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(
+                hwnd,
+                if target.confirm {
+                    windows_sys::core::w!("PDM.ConfirmReady.v1")
+                } else {
+                    windows_sys::core::w!("PDM.ReactReady.v1")
+                },
+            )
+            .is_null()
+            {
                 return 1;
             }
-            let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
-            if !title.eq_ignore_ascii_case("PDM") {
-                return 1;
-            }
-
-            let slot = &mut *(lparam as *mut HWND);
+            let slot = &mut target.hwnd;
             *slot = hwnd;
             0 // stop enumeration
         }
     }
 
-    let mut found: HWND = null_mut();
+    let mut target = Target {
+        hwnd: null_mut(),
+        confirm,
+    };
     unsafe {
-        EnumWindows(Some(enum_proc), (&mut found as *mut HWND) as LPARAM);
+        EnumWindows(Some(enum_proc), (&mut target as *mut Target) as LPARAM);
+        let found = target.hwnd;
         if found.is_null() {
             return false;
         }
         if IsHungAppWindow(found) != 0
             || windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(
                 found,
-                windows_sys::core::w!("PDM.ReactReady.v1"),
+                if confirm {
+                    windows_sys::core::w!("PDM.ConfirmReady.v1")
+                } else {
+                    windows_sys::core::w!("PDM.ReactReady.v1")
+                },
             )
             .is_null()
         {
@@ -173,11 +192,21 @@ pub fn spawn_pdm_ui(tray_popover: bool, view: Option<String>, task_id: Option<St
         tracing::debug!("pdm-ui.exe not found next to pdm-daemon; skipping spawn");
         return false;
     };
+    let focus = || {
+        #[cfg(windows)]
+        {
+            focus_window(view.as_deref() == Some("confirm"))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
     let mut cmd = std::process::Command::new(path);
     if tray_popover {
         cmd.arg("--tray");
     }
-    if let Some(v) = view {
+    if let Some(v) = &view {
         cmd.arg("--view").arg(v);
     }
     if let Some(tid) = task_id {
@@ -196,11 +225,11 @@ pub fn spawn_pdm_ui(tray_popover: bool, view: Option<String>, task_id: Option<St
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
         match child.try_wait() {
-            Ok(Some(status)) => return status.success() && focus_existing_pdm_ui_window(),
+            Ok(Some(status)) => return status.success() && focus(),
             Err(_) => return false,
             Ok(None) => {}
         }
-        if tray_popover || !cfg!(windows) || focus_existing_pdm_ui_window() {
+        if tray_popover || !cfg!(windows) || focus() {
             return true;
         }
     }
@@ -278,6 +307,8 @@ impl RunningDaemon {
             "source.refresh".to_string(),
             "telemetry.map128".to_string(),
             "native.handoff.v1".to_string(),
+            "download.draft".into(),
+            "download.confirm".into(),
             "browser.auto_integration".to_string(),
         ];
 
@@ -313,7 +344,7 @@ impl RunningDaemon {
             } else {
                 // In headless test harness, launch if PDM_UI_EXE exists or return true for RPC verification
                 Arc::new(|view, task_id| {
-                    if std::env::var_os("PDM_UI_EXE").is_some() {
+                    if locate_ui_binary().is_some() {
                         spawn_pdm_ui(false, view, task_id)
                     } else {
                         true
@@ -321,6 +352,14 @@ impl RunningDaemon {
                 })
             };
 
+        let mut drafts = app.subscribe_events();
+        let launch = ui_launcher.clone();
+        let focus_failed = app.draft_focus_failed.clone();
+        let weak = Arc::downgrade(&supervisor);
+        let existing = app
+            .drafts(None)
+            .map_err(|e| io::Error::other(e.error.message))?;
+        let mut stop = app.subscribe_shutdown();
         let ctx = ApiContext {
             app: app.clone(),
             supervisor: supervisor.clone(),
@@ -338,6 +377,61 @@ impl RunningDaemon {
         publish_runtime_discovery(&cfg.runtime_dir, &discovery, &user_sid)?;
 
         // Run zero-UAC HKCU browser auto-integration in the background so IPC startup stays <5ms
+        tokio::spawn(async move {
+            let probes = Arc::new(tokio::sync::Semaphore::new(4));
+            let open = |d: pdm_ipc::DownloadDraft, show: bool| {
+                let Some(sup) = weak.upgrade() else { return };
+                if show {
+                    let launcher = launch.clone();
+                    let id = d.id.clone();
+                    let failed = focus_failed.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !launcher(Some("confirm".into()), Some(id.clone())) {
+                            let _ = failed.send(id);
+                        }
+                    });
+                }
+                if !d.is_media
+                    && (d.size_bytes.is_none()
+                        || !d.filename.contains('.')
+                        || d.filename == "download.bin"
+                        || d.resumable.is_none())
+                {
+                    let probes = probes.clone();
+                    tokio::spawn(async move {
+                        let Ok(_permit) = probes.acquire().await else {
+                            return;
+                        };
+                        if let Err(e) = sup.probe_draft(d).await {
+                            tracing::debug!(code=%e.error.code,"draft probe unavailable");
+                        }
+                    });
+                }
+            };
+            for (index, d) in existing.into_iter().enumerate() {
+                open(d, index == 0);
+            }
+            let mut activation = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+            loop {
+                let event = tokio::select! {_ = stop.changed()=>break, event=drafts.recv()=>event};
+                match event {
+                    Ok(state::BroadcastEvent::Media(
+                        _,
+                        pdm_ipc::WsEventPayload::DraftCreated(d),
+                    )) => {
+                        let show = activation.elapsed() >= std::time::Duration::from_millis(400);
+                        if show {
+                            activation = std::time::Instant::now();
+                        }
+                        open(d, show);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        });
         if cfg.auto_register_browsers {
             tokio::task::spawn_blocking(move || {
                 let status = browser_integration::repair_browsers();

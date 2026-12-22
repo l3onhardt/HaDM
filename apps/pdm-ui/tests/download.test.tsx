@@ -5,7 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { RefreshSourceDialog } from '../src/App';
 import { ClipboardBanner } from '../src/components/ClipboardBanner';
 import { InspectorDrawer } from '../src/components/InspectorDrawer';
-import type { TaskDetail, WsEvent } from '../src/types/ipc';
+import { DownloadConfirmDialog } from '../src/components/DownloadConfirmDialog';
+import type { DownloadDraft, TaskDetail, WsEvent } from '../src/types/ipc';
 import { NewDownloadSheet } from '../src/components/NewDownloadSheet';
 import { DeleteTaskDialog } from '../src/components/DeleteTaskDialog';
 import { daemonClient } from '../src/lib/daemonClient';
@@ -225,7 +226,7 @@ it('keeps successes, cancels stalled resolutions and never submits a page as HTM
   vi.spyOn(daemonClient, 'getMediaResolution').mockResolvedValue(state);
   const cancel = vi.spyOn(daemonClient, 'cancelMediaResolution').mockResolvedValue({ ...state, status: 'canceled' });
   act(() => store.openNewDownload('youtu.be/a\nhttps://test.org/file.zip'));
-  await act(async () => { button().click(); await vi.advanceTimersByTimeAsync(9000); });
+  await act(async () => { button().click(); await vi.advanceTimersByTimeAsync(44000); expect(cancel).not.toHaveBeenCalled(); await vi.advanceTimersByTimeAsync(2000); });
   expect(cancel).toHaveBeenCalledWith('slow');
   expect(create).toHaveBeenCalledOnce();
   expect(create.mock.calls[0][0].source).toMatchObject({ url: 'https://test.org/file.zip' });
@@ -379,4 +380,60 @@ it('keeps custom credentials on one selected origin and blocks mixed origins', a
   expect(button().disabled).toBe(false);
   input('#link', 'https://new.example/f');
   expect(container.querySelector<HTMLInputElement>('[type=password]')?.value).toBe('');
+});
+
+it('keeps a custom destination when the category changes and restores the automatic folder', async () => {
+  act(() => store.openNewDownload('https://files.test/a.zip'));
+  await advance(650);
+  const select = container.querySelector<HTMLSelectElement>('select[aria-label="分类"]')!;
+  const field = container.querySelector<HTMLInputElement>('input[aria-label="保存位置"]')!;
+  const change = (value:string) => act(() => {select.value=value; select.dispatchEvent(new Event('change',{bubbles:true}));});
+  change('video');await advance(120);
+  expect(field.value.endsWith('视频')).toBe(true);
+  input('input[aria-label="保存位置"]','D:\\Custom');
+  change('audio');await advance(120);
+  expect(field.value).toBe('D:\\Custom');
+  act(() => Array.from(container.querySelectorAll('button')).find(b => b.textContent === '恢复自动分类目录')!.click());
+  expect(field.value.endsWith('音乐')).toBe(true);
+});
+
+function draft(id: string): DownloadDraft {
+  return { id, rev: 2, filename: id + '.zip', host: 'example.org', mime: null, size_bytes: 500,
+    resumable: true, category: 'archives', directory: 'D:/files', free_bytes: 100, max_connections: 6,
+    is_media: false, browser_retry: true, plan: null };
+}
+
+it('keeps edits across confirmation queue switches and starts each with its current revision', async () => {
+  vi.spyOn(daemonClient, 'drafts').mockResolvedValue([draft('first'), draft('second')]);
+  const confirm = vi.spyOn(daemonClient, 'confirmDraft').mockImplementation(vi.fn());
+  await act(async () => root.render(<DownloadConfirmDialog />));
+  const name = () => container.querySelector<HTMLInputElement>('input[required]')!;
+  expect(name().selectionEnd).toBe(5);
+  expect(container.textContent).toMatch(/空间不足|Insufficient space/);
+  const queue = container.querySelector<HTMLSelectElement>('header select')!;
+  const choose = (id: string) => act(() => {
+    queue.value = id;
+    queue.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  input('input[required]', 'renamed.pdf');
+  choose('second');
+  input('input[required]', 'another.zip');
+  choose('first');
+  expect(name().value).toBe('renamed.pdf');
+  const all = Array.from(container.querySelectorAll('footer button')).find(b => /全部开始|Start all/.test(b.textContent!)) as HTMLButtonElement;
+  await act(async () => all.click());
+  expect(confirm).toHaveBeenCalledWith('first', expect.objectContaining({rev:2, start:true, filename:'renamed.pdf', category:'documents'}));
+  expect(confirm).toHaveBeenCalledWith('second', expect.objectContaining({rev:2, start:true, filename:'another.zip', category:'archives'}));
+});
+
+it('keeps browser fallback separate from Esc cancellation in the confirmation window', async () => {
+  vi.spyOn(daemonClient, 'drafts').mockResolvedValue([draft('sample')]);
+  const cancel = vi.spyOn(daemonClient, 'cancelDraft').mockResolvedValue();
+  await act(async () => root.render(<DownloadConfirmDialog />));
+  await act(async () => container.querySelector<HTMLButtonElement>('footer button.link')!.click());
+  expect(cancel).toHaveBeenCalledWith('sample', true);
+  await act(async () => {
+    container.querySelector('input')!.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape', bubbles:true}));
+  });
+  expect(cancel).toHaveBeenCalledWith('sample', false);
 });

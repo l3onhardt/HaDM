@@ -108,3 +108,26 @@ it('recovers from a lost post-cancel write and a simultaneous commit timeout', a
   expect(downloads.resume).not.toHaveBeenCalled();
   expect(await loadPendingHandoffs()).toEqual({});
 });
+
+it('holds filename synchronously and aborts if Chrome completed while cancel was in flight', async () => {
+  const { start, native, downloads } = fixture();
+  downloads.search.mockResolvedValue([{state:'complete'}]);
+  const pending = start();
+  const determine = downloads.onDeterminingFilename.addListener.mock.calls[0][0];
+  const suggest = vi.fn();
+  expect(determine({id:1,filename:'archive.zip'},suggest)).toBe(true);
+  await pending;
+  expect(native.interceptCommit).not.toHaveBeenCalled();
+  expect(native.interceptAbort).toHaveBeenCalledOnce();
+  expect(downloads.erase).not.toHaveBeenCalled();
+  expect(suggest).toHaveBeenCalledOnce();
+});
+it('retains abort_pending when both prepare and abort replies are lost',async () => {
+  const {start,native,controller} = fixture();
+  native.interceptDownload.mockRejectedValueOnce(new Error('lost'));
+  native.interceptAbort.mockRejectedValueOnce(new Error('offline'));
+  await start();
+  expect(Object.values(await loadPendingHandoffs())[0].phase).toBe('abort_pending');
+  await controller.reconcilePendingHandoffs();
+  expect(await loadPendingHandoffs()).toEqual({});
+});

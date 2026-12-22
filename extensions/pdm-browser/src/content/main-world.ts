@@ -155,7 +155,7 @@ import { extractBilibiliPlayInfo, extractSpaVideoId } from '@/shared/media-extra
     if (!info.tracks.length) return;
     const page = extractSpaVideoId(location.href);
     const part = Number(new URL(location.href).searchParams.get('p') || 1);
-    const state = w.__INITIAL_STATE__ as { videoData?: { bvid?: string; pages?: { cid?: number }[] } } | undefined;
+    const state = w.__INITIAL_STATE__ as { videoData?: { bvid?: string; title?: string; pic?: string; owner?: { name?: string }; pages?: { cid?: number; part?: string }[] } } | undefined;
     const video = state?.videoData;
     const expectedCid = video?.bvid && page?.startsWith('bili:' + video.bvid + ':') ? video.pages?.[part - 1]?.cid : undefined;
     const cid = String(info.cid ?? query.get('cid') ?? expectedCid ?? w.cid ?? '');
@@ -172,7 +172,10 @@ import { extractBilibiliPlayInfo, extractSpaVideoId } from '@/shared/media-extra
     const key = JSON.stringify([page, cid, part, info.fingerprint]);
     if (key === lastEmittedBiliKey) return;
     lastEmittedBiliKey = key;
-    emit({ kind: 'bili_playinfo', data: { ...value, cid, p: part }, pageUrl: location.href, pageTitle: document.title });
+    emit({ kind: 'bili_playinfo', data: { ...value, cid, p: part, metadata: expectedCid ? {
+      title: video?.title, part: (video?.pages?.length ?? 0) > 1 ? video?.pages?.[part - 1]?.part : undefined,
+      uploader: video?.owner?.name, cover: video?.pic,
+    } : undefined }, pageUrl: location.href, pageTitle: document.title });
   }
 
   function scanPerformanceResources(): void {

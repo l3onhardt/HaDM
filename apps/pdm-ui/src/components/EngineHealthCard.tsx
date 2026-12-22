@@ -6,7 +6,7 @@ import { ArrowSyncIcon } from '../lib/icons';
 
 export function EngineHealthCard({ store }: { store: PdmStore }) {
   const { tools, installing, installTools, refreshTools } = store;
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   useEffect(() => { void refreshTools(); }, [refreshTools]);
   function toolLine(title: string, entries: ToolStatus[], packages: string[]) {
     const available = entries.every(item => item.available);
@@ -26,9 +26,15 @@ export function EngineHealthCard({ store }: { store: PdmStore }) {
   const runtimePackages = [];
   if (!tools?.js_runtime.available || tools.ejs_available) runtimePackages.push(runtime);
   if (!tools?.ejs_available) runtimePackages.push('yt-dlp');
+  const missing = tools ? [
+    ...(!tools.yt_dlp.available || !tools.ejs_available ? ['yt-dlp'] : []),
+    ...(!tools.js_runtime.available ? [runtime] : []),
+    ...(!tools.ffmpeg.available || !tools.ffprobe.available ? ['ffmpeg'] : []),
+  ] : [];
   return <section className="panel" id="engines">
     <header className="flex flex-wrap items-center gap-2">
       <h2 className="mr-auto">{t('engines')}</h2>
+      {missing.length > 0 && <button className="btn primary" disabled={!!installing} onClick={() => installTools(missing)}>{locale === 'zh-CN' ? '一键补齐组件' : 'Install missing tools'}</button>}
       <button className="btn" disabled={!!installing} onClick={refreshTools}><ArrowSyncIcon size={15} />{t('recheck')}</button>
     </header>
     {!tools ? <p>{t('unknown')}</p> : <>

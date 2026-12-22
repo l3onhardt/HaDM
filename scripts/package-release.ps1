@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Assembles the portable Windows x64 哈DM (哈基米 Download Manager) v1.1.3 release directory (including the unpacked
+    Assembles the portable Windows x64 哈DM (哈基米 Download Manager) v1.2.0 release directory (including the unpacked
     localized MV3 extension, one-click Install-PDM.bat, and optional Inno Setup EXE) and ZIP archive.
     By default runs in clean isolated staging without stopping live PDM processes unless -ForceStop is passed.
 .EXAMPLE
@@ -9,7 +9,7 @@
     powershell -ExecutionPolicy Bypass -File E:\PDM\scripts\package-release.ps1 -DeployAndRegister -ForceStop
 #>
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.1.3',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.2.0',
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$InstallerOnly,
     [switch]$DeployAndRegister,

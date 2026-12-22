@@ -1,7 +1,7 @@
 import { PILL_TIMING, type PillSlot } from '@/config/defaults';
-import type { ConnectionState, ExtensionSettings, SafeMediaItem, SessionView } from '@/shared/types';
+import type { TaskRow, ConnectionState, ExtensionSettings, SafeMediaItem, SessionView } from '@/shared/types';
 import { button, element } from '@/shared/dom';
-import { choiceText, choicesFor, qualityName, rank, type Choice } from '@/shared/quality';
+import { progress, choiceText, choicesFor, qualityName, rank, type Choice } from '@/shared/quality';
 import { errorKey, errorText, t } from '@/shared/i18n';
 import { formatDuration } from '@/shared/format';
 import { computePopoverCoords, selectBestSlot, snapToNearestSlot } from './placement';
@@ -21,7 +21,8 @@ interface View {
 }
 interface Actions {
   select: (item: SafeMediaItem) => void;
-  resolve: (retry: boolean) => void;
+  resolve: (retry: boolean, cookies?: boolean) => void;
+  tools: () => void;
   download: (choice: Choice, audio: string, remember: boolean, container?: string) => Promise<void>;
   dismiss: (scope: 'video' | 'site' | 'global') => void;
   saveSlot: (slot: PillSlot) => void;
@@ -79,8 +80,24 @@ export class FloatingPillUi {
     if (this.error) return 'retry';
     return v.session ? 'resolving' : 'downloadVideo';
   }
+  private taskLabel = '';
+  private taskId?: string;
+  clearTask(id: string) {
+    if (this.taskId !== id) return;
+    this.taskId = undefined;
+    this.taskLabel = '';
+    if (this.view) this.update(this.view);
+  }
+  showTask(id: string, task?: TaskRow, waiting = false) {
+    if (task && id !== this.taskId) return;
+    this.taskId = id;
+    this.taskLabel = task ? t(task.status) + (task.status === 'running' ? ' · ' + progress(task).detail : '') : t(waiting ? 'waiting' : 'downloading');
+    this.main.textContent = this.taskLabel;
+  }
   update(view: View) {
-    if (this.view?.video !== view.video) {
+    if (this.view?.video !== view.video || this.view?.session?.url !== view.session?.url) {
+      this.taskLabel = '';
+      this.taskId = undefined;
       this.close();
       this.audio = '';
     }
@@ -91,7 +108,8 @@ export class FloatingPillUi {
     this.ranked = rank(options, view.settings);
     const state = this.state;
     this.main.textContent = state === 'download' && this.ranked.best
-      ? '↓ ' + t('download') + ' ' + qualityName(this.ranked.best.height) : t(state);
+      ? '↓ ' + t('download') + ' ' + (this.ranked.best.kind === 'audio' ? t('onlyAudio') : qualityName(this.ranked.best.height)) : t(state);
+    if (this.taskLabel && this.view?.video === view.video) this.main.textContent = this.taskLabel;
     this.main.title = this.error && !this.ranked.best ? errorText(this.error) : this.main.textContent;
     this.arrow.title = t('quality');
     this.bar.classList.toggle('quiet', view.settings.lowInterference);
@@ -206,6 +224,10 @@ export class FloatingPillUi {
   }
   private renderChoices(body: HTMLElement) {
     const { tiers, audio, all, best } = this.ranked;
+    const low = this.view?.session?.result?.plan?.identity.provider === 'bilibili' && (best?.height ?? 0) <= 720;
+    if (low) body.append(element('div', t('lowQuality'), 'hint'));
+    if (low || /AUTH|RATE_LIMIT|LOGIN/.test(this.error)) body.append(button(t('retryLogin'), () => this.actions.resolve(true, true)));
+    if (/MISSING|UNAVAILABLE/.test(this.error)) body.append(button(t('getTools'), this.actions.tools));
     if (this.state === 'login' || this.state === 'resolving' || !best) {
       body.append(element('div', this.error ? errorText(this.error) : t('resolving'), 'hint'));
       if (this.error) body.append(button(t('retry'), () => this.actions.resolve(true)));
@@ -226,7 +248,7 @@ export class FloatingPillUi {
     more.append(element('summary', t('more')));
     for (const choice of all.filter(c => c.kind !== 'audio')) {
       for (const container of choice.containers) {
-        const label = [choiceText(choice), choice.codec, container].filter(Boolean).join(' · ');
+        const label = [choiceText(choice), container].filter(Boolean).join(' · ');
         more.append(button(label, () => void this.submit(choice, container)));
       }
     }
@@ -234,7 +256,7 @@ export class FloatingPillUi {
     if (audio.length) {
       const group = element('section');
       group.append(element('small', t('audio')));
-      for (const choice of audio) group.append(button(choiceText(choice) + (audio.length > 1 ? ' · ' + choice.codec : ''), () => void this.submit(choice)));
+      for (const choice of audio) group.append(button(choiceText(choice), () => void this.submit(choice)));
       body.append(group);
     }
     if (best) {

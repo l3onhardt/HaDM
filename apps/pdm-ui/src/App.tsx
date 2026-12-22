@@ -20,6 +20,7 @@ import { DeleteTaskDialog } from './components/DeleteTaskDialog';
 import { TaskContextMenu } from './components/TaskContextMenu';
 import type { Row } from './types/ipc';
 
+import { RulesView } from './components/RulesView';
 export function App() {
   const store = usePdmStore();
   const locale = store.settingsView?.value.locale ?? 'zh-CN';
@@ -60,6 +61,7 @@ export function App() {
       const view = value('--view');
       const task = value('--task');
       if (view === 'setup') setSetup(true);
+      else if (view === 'engines') store.openSettings('engines');
       else if (view === 'settings') store.openSettings('browsers');
       else if (view === 'add') store.openNewDownload(task ?? null);
       else if (view === 'tasks' || task) {
@@ -284,7 +286,7 @@ export function App() {
                   <ClipboardBanner store={store} />
                   <FirstRunGuide store={store} paste={paste} />
                 </div>
-                {settings ? <SettingsView store={store} /> : <>
+                {store.nav === 'rules' && store.settingsView ? <RulesView store={store} /> : settings ? <SettingsView store={store} /> : <>
                   <DownloadList ids={store.filteredSortedIds} onVisibleStart={store.setVisibleStart} rowsMap={store.rowsMap}
                     nav={store.nav} density={store.density} selectedIds={store.selectedIds} onSelect={store.selectRow}
                     onInspect={store.openInspector} onTogglePause={store.togglePauseRow} onOpen={open} onReveal={reveal}

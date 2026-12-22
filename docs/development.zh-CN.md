@@ -14,7 +14,7 @@ pwsh -File scripts/build-installer.ps1
 
 脚本先检查 Inno Setup 编译器压缩包和简体中文语言文件的 SHA-256，再验证微软 WebView2 引导程序签名。下载的工具缓存在 `target/` 中。两个前端各自使用 pnpm 锁文件，Rust 工作区和 Tauri 工程各自使用 Cargo 锁文件。
 
-完成后在 `dist/` 找到 `HaDM-1.1.3-Setup-x64.exe` 和 `.exe.sha256`。只需要准备打包工具时可加 `-PrepareToolsOnly`。构建脚本使用独立暂存目录，不会启动新安装程序。
+完成后在 `dist/` 找到 `HaDM-1.2.0-Setup-x64.exe` 和 `.exe.sha256`。只需要准备打包工具时可加 `-PrepareToolsOnly`。构建脚本使用独立暂存目录，不会启动新安装程序。
 
 ## 运行与调试
 

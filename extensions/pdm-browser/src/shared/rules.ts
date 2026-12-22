@@ -57,7 +57,7 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
   }
-  if (h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) return true;
+  if (h.includes(':') && (/^fe[89ab]/.test(h) || h.startsWith('fc') || h.startsWith('fd'))) return true;
   return false;
 }
 
@@ -177,6 +177,7 @@ export function evaluateInterception(input: EvalInterceptionInput): EvalIntercep
   if (input.incognito && !input.allowIncognito) return { action: 'skip', reason: 'incognito_disabled' };
 
   // 4. Correlated Shift+Alt force capture (overrides size/extension gates 7..11, still checks SSRF)
+  if (input.isPost && !input.postReplayable) return { action: 'skip', reason: 'post_not_replayable' };
   if (input.shiftAltForce) {
     if (isPrivateOrLoopbackHost(urlHost)) return { action: 'skip', reason: 'ssrf_private' };
     return { action: 'intercept', reason: 'shift_alt_force' };
@@ -223,9 +224,7 @@ export function evaluateInterception(input: EvalInterceptionInput): EvalIntercep
   }
 
   // 11. Non-replayable POST body
-  if (input.isPost && !input.postReplayable) {
-    return { action: 'skip', reason: 'post_not_replayable' };
-  }
+
 
   // 13. Capture allowlist or default_action
   if (isCaptureExt) return { action: 'intercept', reason: 'capture_extension' };

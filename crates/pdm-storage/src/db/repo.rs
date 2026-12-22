@@ -140,6 +140,14 @@ impl DbRepository {
         task: NewTask,
         receipt: Option<&IdempotencyRecord>,
     ) -> Result<TaskRecord, DbError> {
+        self.create_task_confirmed(task, receipt, None)
+    }
+    pub fn create_task_confirmed(
+        &mut self,
+        task: NewTask,
+        receipt: Option<&IdempotencyRecord>,
+        confirmation: Option<(i64, bool)>,
+    ) -> Result<TaskRecord, DbError> {
         let source_dpapi = match &task.source_secret {
             Some(sec) => Some(protect_envelope(
                 &task.id,
@@ -165,7 +173,25 @@ impl DbRepository {
         let path_key = normalize_path_key(Path::new(&task.final_path));
         let expected_sha256_slice = task.expected_sha256.as_ref().map(|b| b.as_slice());
 
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((rev, skip)) = confirmation {
+            if tx.execute(
+                "DELETE FROM download_drafts WHERE id=?1 AND rev=?2 AND expires_ms>?3",
+                params![task.id, rev, task.created_ms],
+            )? != 1
+            {
+                return Err(DbError::InvalidState("Draft expired or changed".into()));
+            }
+            if skip {
+                tx.execute("UPDATE settings SET value_json=json_set(value_json,'$.confirm_downloads',json('false')) WHERE singleton=1",[])?;
+                tx.execute(
+                    "UPDATE meta SET settings_rev=settings_rev+1 WHERE singleton=1",
+                    [],
+                )?;
+            }
+        }
         let insert_res = tx.execute(
             "INSERT INTO tasks (
                 id, rev, generation, kind, is_media, source_json, source_dpapi, headers_dpapi,
@@ -1972,6 +1998,73 @@ impl DbRepository {
         Ok(rec)
     }
 
+    pub fn save_draft(
+        &mut self,
+        d: &DraftRecord,
+        capture: Option<&str>,
+        receipt: Option<&IdempotencyRecord>,
+    ) -> Result<(), DbError> {
+        let source = protect_envelope(&d.id, "draft.source", d.source.as_slice())?;
+        let headers = d
+            .headers
+            .as_ref()
+            .map(|h| protect_envelope(&d.id, "draft.headers", h.as_slice()))
+            .transpose()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(key)=capture && tx.execute("UPDATE handoffs SET state='committed',request_dpapi=NULL,updated_ms=?1 WHERE profile_id=?2 AND capture_id=?3 AND task_id=?4 AND state='prepared'",params![d.now,d.profile,key,d.id])?!=1 {return Err(DbError::InvalidState("Handoff changed".into()));}
+        if let Some(rec) = receipt {
+            Self::write_receipt(&tx, rec)?;
+        }
+        tx.execute(
+            "INSERT INTO download_drafts VALUES(?1,1,?2,'pending',?3,?4,?5,?6,?7,?7,?8)",
+            params![
+                d.id, d.origin, d.profile, source, headers, d.metadata, d.now, d.expires
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn owns_draft(&self, profile: &str, id: &str, now: i64) -> Result<bool, DbError> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM download_drafts WHERE profile_id=?1 AND id=?2 AND expires_ms>?3)",rusqlite::params![profile,id,now],|row|row.get(0))?)
+    }
+    pub fn draft_metadata(&self, id: Option<&str>, now: i64) -> Result<Vec<String>, DbError> {
+        let mut stmt=self.conn.prepare("SELECT metadata_json FROM download_drafts WHERE (?1 IS NULL OR id=?1) AND expires_ms>?2 ORDER BY created_ms,id")?;
+        Ok(stmt
+            .query_map(params![id, now], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+    pub fn draft_secrets(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<(String, SecretBytes, Option<SecretBytes>), DbError> {
+        let (profile,source,headers):(String,Vec<u8>,Option<Vec<u8>>)=self.conn.query_row("SELECT profile_id,source_dpapi,headers_dpapi FROM download_drafts WHERE id=?1 AND expires_ms>?2",params![id,now],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        Ok((
+            profile,
+            unprotect_envelope(id, "draft.source", &source)?,
+            headers
+                .map(|b| unprotect_envelope(id, "draft.headers", &b))
+                .transpose()?,
+        ))
+    }
+    pub fn update_draft(
+        &self,
+        id: &str,
+        rev: i64,
+        metadata: &str,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        Ok(self.conn.execute("UPDATE download_drafts SET metadata_json=?1,rev=rev+1,updated_ms=?2 WHERE id=?3 AND rev=?4 AND expires_ms>?2",params![metadata,now,id,rev])?==1)
+    }
+    pub fn cancel_draft(&self, id: &str) -> Result<bool, DbError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM download_drafts WHERE id=?1", [id])?
+            == 1)
+    }
+
     pub fn get_handoff(
         &self,
         profile_id: &str,
@@ -2148,6 +2241,8 @@ impl DbRepository {
             }
         }
 
+        tx.execute("UPDATE handoffs SET state='aborted',request_dpapi=NULL,updated_ms=?1 WHERE state='prepared' AND updated_ms<?2",params![now_ms,now_ms-86_400_000])?;
+        tx.execute("DELETE FROM download_drafts WHERE expires_ms<=?1", [now_ms])?;
         // Collect all `prepared` handoffs awaiting browser commit/abort reconciliation.
         {
             let mut stmt = tx.prepare(
@@ -2173,12 +2268,38 @@ impl DbRepository {
             ));
         }
 
-        let id = &pending.op.task_id;
+        self.cleanup_owned_files(
+            &pending.op.task_id,
+            pending.op.delete_file,
+            &pending.final_path,
+            &pending.part_path,
+            pending.op.expected_file_id.as_deref(),
+        )?;
+        self.finish_delete(pending)
+    }
+    pub fn cleanup_canceled(&self, id: &str) -> Result<(), DbError> {
+        if let Some(task) = self.get_task(id)?
+            && task.status == TaskStatus::Canceled
+        {
+            self.cleanup_owned_files(id, false, &task.final_path, &task.part_path, None)?;
+        }
+        Ok(())
+    }
+    fn cleanup_owned_files(
+        &self,
+        id: &str,
+        delete_file: bool,
+        final_path: &str,
+        part_path: &str,
+        expected: Option<&[u8]>,
+    ) -> Result<(), DbError> {
         let mut entries = Vec::new();
         {
-            let mut stmt = self.conn.prepare("SELECT path,file_id,directory FROM task_files
-                WHERE task_id=?1 AND (published=0 OR ?2) ORDER BY directory, length(path) DESC")?;
-            let mut rows = stmt.query(params![id, pending.op.delete_file])?;
+            let mut stmt = self.conn.prepare(
+                "SELECT path,file_id,directory FROM task_files
+                WHERE task_id=?1 AND (published=0 OR ?2) ORDER BY directory, length(path) DESC",
+            )?;
+            let mut rows = stmt.query(params![id, delete_file])?;
             while let Some(row) = rows.next()? {
                 let path = PathBuf::from(row.get::<_, String>(0)?);
                 let bytes: Vec<u8> = row.get(1)?;
@@ -2189,8 +2310,12 @@ impl DbRepository {
         }
         let task = self.get_task(id)?;
         for (path, expected, enabled) in [
-            (&pending.final_path, pending.op.expected_file_id.as_deref(), pending.op.delete_file),
-            (&pending.part_path, task.as_ref().and_then(|t| t.part_file_id.as_deref()), true),
+            (final_path, expected, delete_file),
+            (
+                part_path,
+                task.as_ref().and_then(|t| t.part_file_id.as_deref()),
+                true,
+            ),
         ] {
             let path = Path::new(path);
             if !enabled || entries.iter().any(|e| e.path == path) || !path.try_exists()? { continue; }
@@ -2218,8 +2343,16 @@ impl DbRepository {
         if let Some(record) = task.filter(|t| t.is_media) {
             cleanup_media_staging(&record)?;
         }
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM file_ops WHERE task_id = ?1", [&pending.op.task_id])?;
+        Ok(())
+    }
+    fn finish_delete(&mut self, pending: &PendingFileOp) -> Result<(), DbError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM file_ops WHERE task_id = ?1",
+            [&pending.op.task_id],
+        )?;
         tx.execute("DELETE FROM tasks WHERE id = ?1", [&pending.op.task_id])?;
         tx.execute(
             "UPDATE meta SET change_seq = change_seq + 1, catalog_rev = catalog_rev + 1 WHERE singleton = 1",

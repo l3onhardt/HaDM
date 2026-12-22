@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AudioTrack, HttpHeaders, MediaContainer, MediaResolution, ProbeInfo, Row, TaskSource } from '../types/ipc';
+import { CategorySelect, useDestination } from './RulesView';
+import { fullPath } from '../lib/destination';
+import type { TaskCategory, AudioTrack, HttpHeaders, MediaContainer, MediaResolution, ProbeInfo, Row, TaskSource } from '../types/ipc';
 import { daemonClient } from '../lib/daemonClient';
 import { defaultPreferences, extractLinks, type ExtractedLink, linkKind, manifestVariants, normalizeLink, preferredVariant } from '../lib/media';
 import { DismissIcon, MagnetIcon, PlusIcon } from '../lib/icons';
@@ -65,6 +67,9 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   const [dragging, setDragging] = useState(false);
   const [name, setName] = useState<string>();
   const [directory, setDirectory] = useState<string>();
+  const directoryMode: 'auto' | 'custom' = directory === undefined ? 'auto' : 'custom';
+  const [category, setCategory] = useState<TaskCategory>();
+  const zh = useI18n().locale === 'zh-CN';
   const [connections, setConnections] = useState('');
   const [limit, setLimit] = useState('');
   const [cookie, setCookie] = useState('');
@@ -114,6 +119,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     seq.current++;
     setExcluded(new Set());
     setName(undefined);
+    setCategory(undefined);
     const nextLinks = extractLinks(value);
     const origins = new Set(batchLinks.map(link => new URL(link.url).origin));
     if (!nextLinks.length || nextLinks.some(link => !origins.has(new URL(link.url).origin))) {
@@ -165,7 +171,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     };
     const resolve = () => {
       receive({ resolvingPage: true });
-      return session.start({ url, headers }, resolution => receive({ resolution }), error => receive({ error, resolvingPage: true }));
+      return session.start({ url, headers, ...(attempt ? { force_refresh: true } : {}) }, resolution => receive({ resolution }), error => receive({ error, resolvingPage: true }));
     };
     const timer = window.setTimeout(async () => {
       if (kind === 'page') return resolve();
@@ -190,7 +196,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   const media = kind === 'page' || current?.resolvingPage || !!resolution || kind === 'manifest' || !!manifest || probe?.kind.startsWith('media_');
   const pending = reading || (!!kind && (!current || (current.resolvingPage && !current.error) || resolution?.status === 'resolving'));
   const variants = plan?.variants ?? (manifest ? manifestVariants(manifest) : []);
-  const variant = variants.find(v => v.id === variantId) ?? preferredVariant(variants, prefs);
+  const variant = variants.find(v => v.id === (variantId || resolution?.recommended_variant_id)) ?? preferredVariant(variants, prefs);
   const selected = manifest?.variants.find(v => v.id === variant?.id);
   const audioId = variant?.audio_ids.includes(audio) ? audio : variant?.audio_ids[0];
   const tracks: AudioTrack[] = plan?.audio_tracks ?? manifest?.tracks.filter(v => v.role === 'audio').map(v => ({
@@ -205,7 +211,11 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
   const stem = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').slice(0, 180);
   const suggested = media && extension && stem ? stem.replace(/\.(mp4|webm|mkv|m4a|m3u8|mpd)$/i, '') + '.' + extension : stem;
   const filename = name ?? (media ? suggested : title);
-  const path = directory ?? settings?.default_dir ?? '';
+  const destinationInput = { filename, category, url, mime: variant?.audio_only ? undefined : probe?.mime, is_media: !!media };
+  const preview = useDestination(destinationInput);
+  const dest = preview?.value?.destination;
+  const selectedCategory = category ?? dest?.category ?? probe?.suggested_category ?? 'other';
+  const path = directory ?? (!batch && dest?.directory || settings?.default_dir || '');
   const problem = current?.error ?? resolution?.error;
   const error = problem ? errorText(problem, t('resolveFailed')) : manifest?.is_live ? t('live') :
     media && !pending && !variant ? t('resolveFailed') : !batch && !kind && input.trim() ? t('invalidLink') : '';
@@ -217,16 +227,16 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     let state = await daemonClient.startMediaResolution({ url: page });
     const id = state.resolution_id;
     try {
-      for (let poll = 0; state.status === 'resolving' && poll < 16; poll++) {
+      for (let poll = 0; state.status === 'resolving' && poll < 90; poll++) {
         await new Promise(resolve => window.setTimeout(resolve, 500));
         state = await daemonClient.getMediaResolution(id);
       }
       if (state.status === 'resolving') throw new Error('RESOLVE_TIMEOUT');
-      const choice = state.status === 'ready' && state.plan && preferredVariant(state.plan.variants, prefs);
+      const choice = state.status === 'ready' && state.plan && (state.plan.variants.find(v => v.id === state.recommended_variant_id) ?? preferredVariant(state.plan.variants, prefs));
       if (!choice) throw state.error ?? new Error('INVALID_TRACK_SELECTION');
       return await daemonClient.createResolvedDownload({
         resolution_id: id, revision: state.revision, variant_id: choice.id, audio_id: choice.audio_ids[0],
-        container: prefs.default_container, directory: path.trim() || undefined, start, request_id: crypto.randomUUID(),
+        container: prefs.default_container, directory: directory?.trim(), start, request_id: crypto.randomUUID(),
       });
     } finally {
       await daemonClient.cancelMediaResolution(id).catch(() => {});
@@ -264,7 +274,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
           }
           source = { type: 'http', url, headers };
         }
-        created.push(await daemonClient.createTask({ source, start, directory: path.trim() || undefined, ...limits }));
+        created.push(await daemonClient.createTask({ source, start, directory: directory?.trim(), ...limits }));
       } catch (error) {
         failures.push({ index: index + 1, reason: errorText(error) });
       } finally {
@@ -298,10 +308,11 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
     }
     setBusy(true);
     setFailure('');
-    const common = { start, directory: path.trim() || undefined, filename: filename.trim() || undefined };
     const limits = { max_connections: Number(connections) || undefined, speed_limit_Bps: limit ? Math.round(Number(limit) * 1e6) : null };
     try {
       if (batch) return await submitBatch(start, limits);
+      const target = dest ?? (await daemonClient.destination(destinationInput)).destination;
+      const common = { start, category: target.category, directory: directory?.trim(), filename: filename.trim() || undefined };
       let row: Row;
       if (resolution && plan && variant) {
         const payload = { ...common, resolution_id: resolution.resolution_id,
@@ -318,7 +329,7 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
         if (kind === 'torrent') source = { type: 'torrent', url, torrent_base64: torrent?.base64 };
         else if (kind === 'magnet') source = { type: 'magnet', uri: url };
         else source = { type: 'http', url, headers };
-        row = await daemonClient.createTask({ ...common, ...limits, source, category: probe?.suggested_category });
+        row = await daemonClient.createTask({ ...common, ...limits, source });
       }
       store.downloadCreated(row, start);
     } catch (err) { showError(err); setBusy(false); }
@@ -365,7 +376,11 @@ export function NewDownloadSheet({ store, onTools }: { store: PdmStore; onTools:
         {variant && <QualityPicker variants={variants} variant={variant} audioTracks={tracks} audioId={audioId}
           containers={containers} container={container} onVariant={id => { setVariantId(id); setAudio(''); }} onAudio={setAudio} onContainer={setFormat} />}
         {!batch && <label className="block">{t('name')}<input name="filename" autoComplete="off" value={filename} onChange={e => setName(e.target.value)} /></label>}
-        <div><p className="mb-1">{t('directory')}</p><DirectoryField label={t('directory')} value={path} onChange={setDirectory} onError={showError} /></div>
+        {!batch && <label>{zh ? '分类' : 'Category'}<CategorySelect value={selectedCategory} onChange={setCategory} /></label>}
+        <div><p className="mb-1">{t('directory')}</p><DirectoryField label={t('directory')} value={path} onChange={setDirectory} onError={showError} />
+          {directoryMode === 'custom' && <button type="button" className="link" onClick={() => setDirectory(undefined)}>{zh ? '恢复自动分类目录' : 'Restore automatic folder'}</button>}
+          {!batch && filename && <output className="mt-1 block break-all text-meta text-fg-secondary">{fullPath(path,dest?.filename ?? filename)}</output>}
+        </div>
         <details>
           <summary className="cursor-pointer font-medium text-accent-text">{t('more')}</summary>
           <div className="form-grid mt-3">

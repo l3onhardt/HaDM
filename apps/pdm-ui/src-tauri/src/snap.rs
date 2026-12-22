@@ -15,7 +15,7 @@ mod win {
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+        AllowSetForegroundWindow, EnumWindows, GetForegroundWindow, GetWindowRect,
         GetWindowThreadProcessId, HTMAXBUTTON, HWND_TOPMOST, IsHungAppWindow, IsIconic,
         IsWindowVisible, SMTO_ABORTIFHUNG, SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
         SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
@@ -26,12 +26,16 @@ mod win {
     use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
-    pub fn acquire_instance() -> std::io::Result<Option<OwnedHandle>> {
+    pub fn acquire_instance(confirm: bool) -> std::io::Result<Option<OwnedHandle>> {
         unsafe {
             let handle = CreateMutexW(
                 std::ptr::null(),
                 0,
-                windows_sys::core::w!(r"Local\PDM.Main.v1"),
+                if confirm {
+                    windows_sys::core::w!(r"Local\PDM.Confirm.v1")
+                } else {
+                    windows_sys::core::w!(r"Local\PDM.Main.v1")
+                },
             );
             if handle.is_null() {
                 return Err(std::io::Error::last_os_error());
@@ -79,7 +83,15 @@ mod win {
                 }
             }
         }
-        if msg == WM_NCHITTEST {
+        if msg == WM_NCHITTEST
+            && unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(
+                    hwnd,
+                    windows_sys::core::w!("PDM.ConfirmReady.v1"),
+                )
+            }
+            .is_null()
+        {
             let x = (lparam as i32 & 0xFFFF) as i16 as i32;
             let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
 
@@ -164,6 +176,7 @@ mod win {
     }
 
     struct FindMainState {
+        confirm: bool,
         self_pid: u32,
         found: HWND,
     }
@@ -195,19 +208,19 @@ mod win {
         if pid == 0 || pid == state.self_pid {
             return 1;
         }
-        let mut title_buf = [0u16; 64];
-        let title_len =
-            unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
-        if title_len <= 0 {
-            return 1;
-        }
-        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
-        if title == "PDM"
-            && pid_is_pdm_ui(pid)
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongW, WS_EX_TOOLWINDOW,
+        };
+        if pid_is_pdm_ui(pid)
+            && unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOOLWINDOW == 0
             && !unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(
                     hwnd,
-                    windows_sys::core::w!("PDM.ReactReady.v1"),
+                    if state.confirm {
+                        windows_sys::core::w!("PDM.ConfirmReady.v1")
+                    } else {
+                        windows_sys::core::w!("PDM.ReactReady.v1")
+                    },
                 )
             }
             .is_null()
@@ -218,7 +231,7 @@ mod win {
         1
     }
 
-    /// Finds any already-running `pdm-ui.exe` main window (titled `"PDM"`, excluding `"PDM Tray"`),
+    /// Finds any already-running `pdm-ui.exe` main window,
     /// restores it if minimized, and brings it reliably to the foreground.
     pub fn focus_existing_main_window() -> bool {
         activate(&[]) == Some(true)
@@ -228,6 +241,7 @@ mod win {
     /// never deliver the same navigation twice, even if Windows denies focus.
     pub fn activate(args: &[String]) -> Option<bool> {
         let mut state = FindMainState {
+            confirm: args.windows(2).any(|a| a == ["--view", "confirm"]),
             self_pid: std::process::id(),
             found: std::ptr::null_mut(),
         };

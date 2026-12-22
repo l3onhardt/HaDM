@@ -165,6 +165,11 @@ pub fn build_router(ctx: ApiContext) -> Router {
         .route("/api/v1/health", get(get_health))
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/probe", post(post_probe))
+        .route("/api/v1/destination", post(destination_preview))
+        .route("/api/v1/download-drafts", get(list_drafts))
+        .route("/api/v1/download-drafts/{id}", get(get_draft))
+        .route("/api/v1/download-drafts/{id}/confirm", post(confirm_draft))
+        .route("/api/v1/download-drafts/{id}/cancel", post(cancel_draft))
         .route("/api/v1/media/resolutions", post(start_resolution))
         .route(
             "/api/v1/media/resolutions/{id}",
@@ -207,6 +212,116 @@ pub fn build_router(ctx: ApiContext) -> Router {
         .with_state(ctx)
 }
 
+#[derive(serde::Deserialize)]
+struct Preview {
+    filename: String,
+    url: Option<String>,
+    mime: Option<String>,
+    is_media: Option<bool>,
+    category: Option<pdm_ipc::WireCategory>,
+    directory: Option<String>,
+    rules: Option<RulesConfig>,
+    routing: Option<pdm_ipc::CategoryRoutingConfig>,
+    root: Option<String>,
+}
+async fn destination_preview(
+    State(ctx): State<ApiContext>,
+    headers: HeaderMap,
+    Json(input): Json<Preview>,
+) -> Response {
+    use crate::destination::*;
+    if let Err(error) = ctx.require_ui_or_cli(&headers) {
+        return json_err(&request_id_from(&headers), error);
+    }
+    let preview = || {
+        let mut settings = ctx.app.get_settings().value;
+        if let Some(root) = input.root {
+            settings.default_dir = root;
+        }
+        if let Some(routing) = input.routing {
+            settings.category_routing = routing;
+        }
+        validate_settings(&settings)?;
+        if let Some(dir) = &input.directory {
+            validate_dir(dir)?;
+        }
+        let url = input.url.as_deref().and_then(|s| url::Url::parse(s).ok());
+        let out = resolve_destination(
+            Input {
+                filename: &input.filename,
+                host: url.as_ref().and_then(|u| u.host_str()),
+                mime: input.mime.as_deref(),
+                category: input.category,
+                directory: input.directory.as_deref(),
+                is_media: input.is_media.unwrap_or(false),
+            },
+            &settings,
+            &input.rules.unwrap_or_else(|| ctx.app.get_rules().value),
+        );
+        Ok(serde_json::json!({
+            "destination": out,
+            "free_bytes": free_bytes(&out.directory),
+            "extensions": EXTENSIONS,
+        }))
+    };
+    media_reply(&headers, StatusCode::OK, preview())
+}
+async fn list_drafts(State(ctx): State<ApiContext>, headers: HeaderMap) -> Response {
+    media_reply(
+        &headers,
+        StatusCode::OK,
+        ctx.require_ui_or_cli(&headers)
+            .and_then(|_| ctx.app.drafts(None)),
+    )
+}
+async fn get_draft(
+    State(ctx): State<ApiContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    media_reply(
+        &headers,
+        StatusCode::OK,
+        ctx.require_ui_or_cli(&headers)
+            .and_then(|_| ctx.app.draft(&id)),
+    )
+}
+async fn cancel_draft(
+    State(ctx): State<ApiContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Err(e) = ctx.require_ui_or_cli(&headers) {
+        return json_err(&request_id_from(&headers), e);
+    }
+    let result = if query.get("browser").is_some_and(|s| s == "1") {
+        ctx.app.browser_retry(&id).await
+    } else {
+        ctx.app.cancel_draft(&id)
+    };
+    media_reply(
+        &headers,
+        StatusCode::OK,
+        result.map(|_| serde_json::json!({"id":id})),
+    )
+}
+async fn confirm_draft(
+    State(ctx): State<ApiContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut req): Json<pdm_ipc::ConfirmDraft>,
+) -> Response {
+    if let Err(e) = ctx.require_ui_or_cli(&headers) {
+        return json_err(&request_id_from(&headers), e);
+    }
+    req.id = id;
+    media_reply(
+        &headers,
+        StatusCode::CREATED,
+        ctx.supervisor.confirm_draft(req).await,
+    )
+}
 async fn get_health(State(ctx): State<ApiContext>, headers: HeaderMap) -> Response {
     let req_id = request_id_from(&headers);
     if let Err(e) = ctx.authenticate(&headers) {
@@ -1092,7 +1207,8 @@ async fn install_tool(
     let result = if req.rollback {
         pdm_resolver::tools::rollback(&req.tool).await
     } else {
-        pdm_resolver::tools::install_tool(&req.tool).await
+        pdm_resolver::tools::install_tool(&req.tool, ctx.app.get_settings().value.proxy.as_ref())
+            .await
     };
     let status = pdm_resolver::tools::status(&ctx.supervisor.paths()).await;
     ctx.app

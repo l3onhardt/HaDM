@@ -15,6 +15,14 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 static EXTERNAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 pub fn key(req: &StartMediaResolutionRequest, paths: &ToolPaths, url: &Url) -> [u8; 32] {
+    key_with_proxy(req, paths, url, None)
+}
+pub fn key_with_proxy(
+    req: &StartMediaResolutionRequest,
+    paths: &ToolPaths,
+    url: &Url,
+    config: Option<&pdm_ipc::ProxyConfig>,
+) -> [u8; 32] {
     let mut canonical = req.url.clone();
     if generic::classify(&req.url) == Route::Bilibili && url.domain() != Some("b23.tv") {
         let part = url
@@ -35,7 +43,15 @@ pub fn key(req: &StartMediaResolutionRequest, paths: &ToolPaths, url: &Url) -> [
         }
     }
     Sha256::digest(
-        serde_json::to_vec(&(canonical, &req.headers, &req.captured, paths)).unwrap_or_default(),
+        serde_json::to_vec(&(
+            canonical,
+            &req.headers,
+            &req.captured,
+            &req.page_title,
+            paths,
+            config,
+        ))
+        .unwrap_or_default(),
     )
     .into()
 }
@@ -44,16 +60,18 @@ pub async fn resolve(
     paths: &ToolPaths,
     cancel: &CancellationToken,
     refresh: bool,
+    config: Option<&pdm_ipc::ProxyConfig>,
 ) -> Result<MediaPlan> {
     let url = Url::parse(&req.url).map_err(failed)?;
     pdm_net::SsrfPolicy::strict()
         .validate_url_static(&url)
         .map_err(failed)?;
+    let proxy = crate::proxy::effective(config, &req.url);
     let work = async {
         let mut route = generic::classify(&req.url);
         if route == Route::Unknown {
-            use pdm_net::{HttpRequest, HttpTransport, ReqwestTransport};
-            let transport = ReqwestTransport::new(Default::default()).map_err(failed)?;
+            use pdm_net::{HttpRequest, HttpTransport};
+            let transport = crate::proxy::transport(proxy.as_deref())?;
             let mut probe = HttpRequest::get(url.clone());
             probe.headers.insert("range", "bytes=0-0".parse().unwrap());
             let result = transport.execute(probe).await.map_err(failed)?;
@@ -73,24 +91,37 @@ pub async fn resolve(
                 Route::Direct
             };
         }
+        let mut native_error = None;
         let native = if route == Route::Bilibili {
-            timeout(Duration::from_secs(10), bilibili::resolve(req))
-                .await
-                .ok()
-                .and_then(Result::ok)
+            match timeout(Duration::from_secs(18), bilibili::resolve(req, config)).await {
+                Ok(Ok(plan)) => Some(plan),
+                Ok(Err(e)) => {
+                    native_error = Some(e);
+                    None
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };
         let mut plan = if let Some(plan) = native {
             plan
         } else if matches!(route, Route::Bilibili | Route::Web | Route::Youtube) {
-            pdm_net::SsrfPolicy::strict()
-                .validate_url(&url)
-                .await
-                .map_err(|e| error(&e.code))?;
+            if proxy.is_none() {
+                pdm_net::SsrfPolicy::strict()
+                    .validate_url(&url)
+                    .await
+                    .map_err(|e| error(&e.code))?;
+            }
             let _permit = EXTERNAL.acquire().await.map_err(failed)?;
             let tools = tools::status(paths).await;
-            ytdlp::resolve(req, &tools, cancel).await?
+            ytdlp::resolve(req, &tools, cancel, proxy.as_deref())
+                .await
+                .map_err(|e| {
+                    native_error
+                        .filter(|err| matches!(err.code.as_str(), "AUTH_EXPIRED" | "RATE_LIMITED"))
+                        .unwrap_or(e)
+                })?
         } else {
             generic::direct(req, route)?
         };
@@ -99,7 +130,7 @@ pub async fn resolve(
             && !refresh
         {
             plan.summary.metadata.thumbnail_id =
-                timeout(Duration::from_secs(3), cache::thumbnail(&url))
+                timeout(Duration::from_secs(3), cache::thumbnail(&url, config))
                     .await
                     .ok()
                     .flatten();
@@ -112,14 +143,17 @@ pub async fn resolve(
         Ok(plan)
     };
     let future = async {
+        let key = key_with_proxy(req, paths, &url, config);
         if refresh {
-            work.await
-        } else {
-            cache::cached(key(req, paths, &url), work).await
+            return work.await;
         }
+        if req.force_refresh {
+            cache::invalidate(key).await;
+        }
+        cache::cached(key, work).await
     };
     tokio::select! {
         _ = cancel.cancelled() => Err(error("CANCELED")),
-        res = timeout(Duration::from_secs(30), future) => res.unwrap_or_else(|_| Err(error("RESOLVE_TIMEOUT"))),
+        res = timeout(Duration::from_secs(45), future) => res.unwrap_or_else(|_| Err(error("RESOLVE_TIMEOUT"))),
     }
 }

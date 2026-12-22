@@ -13,6 +13,7 @@ serde_json.workspace = true
 url.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+md-5 = "0.10"
 hex.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "fs", "time", "macros", "sync", "rt"] }

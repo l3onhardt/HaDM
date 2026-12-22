@@ -348,7 +348,9 @@ async fn events_ws_mock_engine_completion_and_native_ws_handoff() {
         id: Uuid::new_v4().hyphenated().to_string(),
         version: 1,
         body: NativeRequestBody::DownloadCreate(BrowserCreateRequest {
+            confirm: None,
             items: vec![BrowserCreateItem {
+                incognito: None,
                 source: WireSource::Http {
                     url: "http://127.0.0.1:9999/internal".to_string(),
                     method: None,
@@ -384,6 +386,7 @@ async fn events_ws_mock_engine_completion_and_native_ws_handoff() {
         id: Uuid::new_v4().hyphenated().to_string(),
         version: 1,
         body: NativeRequestBody::InterceptDownload(CapturePayload {
+            incognito: None,
             capture_id: cap_id.clone(),
             browser_download_id: 42,
             source: HttpSource {
@@ -428,6 +431,7 @@ async fn events_ws_mock_engine_completion_and_native_ws_handoff() {
         id: Uuid::new_v4().hyphenated().to_string(),
         version: 1,
         body: NativeRequestBody::InterceptCommit(HandoffPayload {
+            confirm: None,
             capture_id: cap_id,
         }),
     };
@@ -557,7 +561,7 @@ async fn media_session_worker_round_trip_and_profile_isolation() {
         .await
         .unwrap();
     assert_eq!(row.id, replay.id);
-    assert_eq!(row.quality_label.as_deref(), Some("1080P"));
+    assert_eq!(row.quality_label.as_deref(), Some("1080P · AVC"));
     let browser = IpcClient::from_discovery(daemon.discovery.clone(), "pdm-native-host");
     let mut ws = browser.connect_native_ws().await.unwrap();
     let handshake = json!({
@@ -681,4 +685,84 @@ async fn media_session_worker_round_trip_and_profile_isolation() {
     drop(ws);
     daemon.shutdown(false).await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn negotiated_draft_survives_restart_and_confirms_once() {
+    use serde_json::{Value, json};
+    let dir = temp_runtime_dir("drafts");
+    let config = || DaemonConfig {
+        runtime_dir: dir.clone(),
+        db_path: Some(dir.join("drafts.db")),
+        default_download_dir: dir.join("downloads"),
+        pipe_pool_size: 8,
+        enable_tray: false,
+        auto_register_browsers: false,
+        transfer_idle_secs: Some(5),
+    };
+    let daemon = RunningDaemon::start(config()).await.unwrap();
+    let browser = IpcClient::from_discovery(daemon.discovery.clone(), "pdm-native-host");
+    let mut ws = browser.connect_native_ws().await.unwrap();
+    let mut draft = String::new();
+    for (kind, payload) in [
+        (
+            "hello",
+            json!({"profile_id":"draft-user","browser":"chrome","extension_version":"1.1.3","capabilities":["download.draft","download.confirm"]}),
+        ),
+        (
+            "intercept.download",
+            json!({"capture_id":"draft-test","browser_download_id":222,"source":{"type":"http","method":"POST","url":"https://cdn.example.org/report?ticket=secret","headers":{"cookie":"sid=secret"},"post_body_base64":"aGk="},"page_title":"Wrong title","mime":"application/pdf","rules_rev":1}),
+        ),
+        ("intercept.commit", json!({"capture_id":"draft-test"})),
+        ("intercept.status", json!({"capture_id":"draft-test"})),
+    ] {
+        let msg = json!({"version":1,"id":kind,"type":kind,"payload":payload});
+        ws.send(Message::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let result: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(result["type"], format!("{kind}.result"), "{result}");
+        if kind == "intercept.commit" {
+            draft = result["payload"]["draft_id"].as_str().unwrap().into();
+        }
+        if kind == "intercept.status" {
+            assert_eq!(result["payload"]["draft_id"], draft);
+        }
+    }
+    drop(ws);
+    daemon.shutdown(false).await;
+    let daemon = RunningDaemon::start(config()).await.unwrap();
+    let ui = IpcClient::from_discovery(daemon.discovery.clone(), "pdm-ui");
+    let path = format!("/api/v1/download-drafts/{draft}");
+    let view: Value = ui.get_json(&path).await.unwrap();
+    assert!(!view.to_string().contains("secret"));
+    assert_eq!(view["category"], "documents");
+    assert_eq!(view["filename"], "report");
+    assert_eq!(view["browser_retry"], false);
+    assert!(ui.get_task(&draft).await.is_err());
+    let confirm = format!("{path}/confirm");
+    let invalid: Result<Value, _> = ui
+        .post_json(
+            &confirm,
+            &json!({"directory":"relative","rev":1,"skip":true}),
+            None,
+        )
+        .await;
+    assert!(invalid.is_err());
+    assert!(daemon.app.get_settings().value.confirm_downloads);
+    let req = json!({"rev":1,"filename":"报告.pdf","skip":true,"start":false,"max_connections":2});
+    let row: TaskRow = ui.post_json(&confirm, &req, None).await.unwrap();
+    assert_eq!(row.id, draft);
+    assert_eq!(row.status, pdm_ipc::WireTaskStatus::Paused);
+    assert_eq!(
+        std::path::PathBuf::from(ui.get_task(&draft).await.unwrap().final_path),
+        dir.join("downloads").join("文档").join("报告.pdf")
+    );
+    assert!(!daemon.app.get_settings().value.confirm_downloads);
+    assert!(ui.get_json::<Value>(&path).await.is_err());
+    let duplicate: Result<Value, _> = ui.post_json(&confirm, &req, None).await;
+    assert!(duplicate.is_err());
+    daemon.shutdown(false).await;
+    std::fs::remove_dir_all(dir).unwrap();
 }

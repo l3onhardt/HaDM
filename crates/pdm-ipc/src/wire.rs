@@ -24,7 +24,7 @@ pub enum WireTaskKind {
     Bittorrent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireCategory {
     Documents,
@@ -896,7 +896,7 @@ pub struct SpeedSchedule {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct RulesConfig {
     pub interception: InterceptionConfig,
     pub categories: Vec<CategoryRule>,
@@ -997,8 +997,55 @@ pub struct BrowserIntegrationStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CategoryDirectory {
+    Inherit,
+    Subdirectory { name: String },
+    Absolute { path: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CategoryRoutingConfig {
+    pub enabled: bool,
+    pub directories: std::collections::BTreeMap<WireCategory, CategoryDirectory>,
+}
+impl Default for CategoryRoutingConfig {
+    fn default() -> Self {
+        use WireCategory::*;
+        Self {
+            enabled: true,
+            directories: [
+                (Video, "视频"),
+                (Audio, "音乐"),
+                (Archives, "压缩包"),
+                (Documents, "文档"),
+                (Software, "程序"),
+                (Images, "图片"),
+                (Other, ""),
+            ]
+            .into_iter()
+            .map(|(category, name)| {
+                (
+                    category,
+                    if name.is_empty() {
+                        CategoryDirectory::Inherit
+                    } else {
+                        CategoryDirectory::Subdirectory { name: name.into() }
+                    },
+                )
+            })
+            .collect(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsConfig {
+    #[serde(default)]
+    pub category_routing: CategoryRoutingConfig,
+    #[serde(default = "default_true")]
+    pub confirm_downloads: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -1036,6 +1083,12 @@ pub struct SettingsConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_routing: Option<CategoryRoutingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_downloads: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_on_complete: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_check_updates: Option<bool>,
     #[serde(default)]
@@ -1169,4 +1222,44 @@ pub struct AppUpdateStatus {
     pub checked_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<WireError>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DownloadDraft {
+    pub id: String,
+    pub rev: i64,
+    pub origin: String,
+    pub expires_ms: u64,
+    pub filename: String,
+    pub host: String,
+    pub mime: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub resumable: Option<bool>,
+    pub category: WireCategory,
+    pub directory: String,
+    pub free_bytes: Option<u64>,
+    pub max_connections: Option<u8>,
+    pub is_media: bool,
+    pub plan: Option<crate::MediaPlanSummary>,
+    pub variant_id: Option<String>,
+    pub audio_id: Option<String>,
+    pub container: Option<WireContainer>,
+    pub browser_retry: bool,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfirmDraft {
+    pub id: String,
+    pub rev: i64,
+    pub filename: Option<String>,
+    pub directory: Option<String>,
+    pub category: Option<WireCategory>,
+    pub max_connections: Option<u8>,
+    pub speed_limit_bps: Option<u64>,
+    pub start: Option<bool>,
+    pub skip: Option<bool>,
+    pub variant_id: Option<String>,
+    pub audio_id: Option<String>,
+    pub container: Option<WireContainer>,
+    pub mime: Option<String>,
 }

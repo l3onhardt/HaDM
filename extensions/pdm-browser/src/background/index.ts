@@ -13,7 +13,7 @@ import {
   loadSentTasks,
   loadSettings,
   loadSiteOverrides,
-  recordSentTask,
+
   saveLocalPause,
   savePillPosition,
   savePopupSnapshot,
@@ -37,7 +37,7 @@ import {
 } from './context-menus';
 import { InterceptionController } from './interception';
 import { NativeClient, NativeRpcError } from './native-client';
-import { collectCookiesForUrl, MediaSniffer } from './sniffer';
+import { cookieStore, collectCookiesForUrl, MediaSniffer } from './sniffer';
 import { usableTrack } from './youtube-resolver';
 
 const PAUSE_ALARM_NAME = 'pdm.pause_expire';
@@ -48,11 +48,17 @@ const interception = new InterceptionController(native, sniffer);
 const tasks = new TaskUpdates(native);
 const frames = new Map<string, { generation: number; documentId?: string; url: string }>();
 const frameKey = (tabId: number, frameId: number) => tabId + ':' + frameId;
-const sessions = new MediaSessions(native, async url => {
+async function siteCookies(url: string, tabId: number, topLevel?: string | null) {
+  const allowed = (await loadSiteOverrides())[extractEtld1(url)]?.cookies ?? (await loadSettings()).allowSiteCookies;
+  if (!allowed || !url.startsWith('https://')) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab) return;
+  const store = await cookieStore(tabId, tab.incognito);
+  return store === null ? undefined : collectCookiesForUrl(url, topLevel, store);
+}
+const sessions = new MediaSessions(native, async (url, tabId) => {
   const headers: HttpHeaders = { referer: url, 'user-agent': navigator.userAgent };
-  if ((await loadSettings()).allowSiteCookies && url.startsWith('https://')) {
-    headers.cookie = await collectCookiesForUrl(url);
-  }
+  headers.cookie = await siteCookies(url, tabId);
   return headers;
 }, tabId => {
   void broadcastTabMedia(tabId);
@@ -93,7 +99,7 @@ async function submitResolved(tabId: number, frameId: number | undefined, reques
     throw Object.assign(new Error(), { code: 'UNSUPPORTED_ENCRYPTION' });
   }
   const result = await sessions.download(tabId, frameId, request);
-  tasks.attach(tabId, result.task_id, view?.result?.plan?.metadata.title || t('video'));
+  tasks.attach(tabId, result.task_id, view?.result?.plan?.metadata.title || t('video'), !!result.draft_id, true);
   flashSuccessBadge();
   return { ok: true, ...result };
 }
@@ -103,7 +109,7 @@ let badgeFlashTimer: ReturnType<typeof setTimeout> | null = null;
 function flashSuccessBadge(): void {
   if (badgeFlashTimer) clearTimeout(badgeFlashTimer);
   void chrome.action.setBadgeBackgroundColor({ color: '#30D158' });
-  void chrome.action.setBadgeText({ text: '✓' });
+  void chrome.action.setBadgeText({ text: tasks.hasWaiting() ? t('waitingBadge') : '✓' });
   badgeFlashTimer = setTimeout(() => {
     badgeFlashTimer = null;
     void refreshActiveTabBadge();
@@ -118,7 +124,9 @@ async function updateTabBadge(tabId: number): Promise<void> {
     return item.manifest.tracks.some((t) => t.encryption !== 'drm');
   }).length;
 
-  if (downloadableCount > 0) {
+  if (tasks.hasWaiting()) {
+    await chrome.action.setBadgeText({ text: t('waitingBadge'), tabId }).catch(() => {});
+  } else if (downloadableCount > 0) {
     await chrome.action.setBadgeBackgroundColor({ color: '#0A84FF', tabId }).catch(() => {});
     await chrome.action.setBadgeText({ text: String(downloadableCount), tabId }).catch(() => {});
   } else {
@@ -128,6 +136,7 @@ async function updateTabBadge(tabId: number): Promise<void> {
 
 async function refreshActiveTabBadge(): Promise<void> {
   try {
+    if (!badgeFlashTimer) await chrome.action.setBadgeText({ text: tasks.hasWaiting() ? t('waitingBadge') : '' });
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tab?.id != null) await updateTabBadge(tab.id);
   } catch {
@@ -230,8 +239,8 @@ async function buildMediaHeaders(item: MediaItem, targetUrl?: string): Promise<H
 
   if (!headers.referer && isHttpUrl(item.pageUrl)) headers.referer = item.pageUrl;
   if (!headers['user-agent']) headers['user-agent'] = navigator.userAgent;
-  if ((await loadSettings()).allowSiteCookies && effectiveUrl.startsWith('https://')) {
-    const cookie = await collectCookiesForUrl(effectiveUrl, item.frameOrigin || item.pageUrl);
+  if (effectiveUrl.startsWith('https://')) {
+    const cookie = await siteCookies(effectiveUrl, item.tabId, item.frameOrigin || item.pageUrl);
     if (cookie) headers.cookie = cookie;
   }
   return headers;
@@ -328,7 +337,7 @@ async function handleDownloadMediaItem(
   const filename = buildSafeMediaFilename(title, containerExt);
 
   try {
-    if (configure && manifestFormat === 'progressive') {
+    if (configure && manifestFormat === 'progressive' && !native.supports('download.draft')) {
       const res = await native.downloadCreate({
         items: [
           {
@@ -340,16 +349,23 @@ async function handleDownloadMediaItem(
         ],
         mode: 'configure',
       });
-      const taskId = res.task_ids[0] ?? '';
+      const taskId = res.draft_ids?.[0] ?? res.task_ids[0] ?? '';
       if (taskId) {
-        await recordSentTask({ task_id: taskId, filename: filename || title || 'video', sent_at_ms: Date.now(), url: targetUrl });
+        tasks.attach(tabId, taskId, filename || title || 'video', !!res.draft_ids?.length);
         sniffer.markVariantSent(item.tabId, item.mediaKey, selection.variant_id);
       }
       flashSuccessBadge();
       return { ok: true, task_id: taskId };
     }
 
+    const choices = native.supports('download.draft') && item.manifest ? {
+      hint: item.manifest,
+      tracks: Object.fromEntries(Object.entries(item.directTracks ?? {}).filter(([,track]) => usableTrack(track)).map(([key,track]) => [key, {
+        url:track.url, backup_urls:track.backupUrls ?? [], container:track.container,
+      }])),
+    } : {};
     const res = await native.mediaDownload({
+      ...choices,
       source: { type: 'http', url: targetUrl, method: 'GET', headers },
       selection,
       manifest_body: manifestFormat === 'hls' || manifestFormat === 'dash' ? item.manifestBody : null,
@@ -360,14 +376,14 @@ async function handleDownloadMediaItem(
       filename,
       page_title: title,
     }, requestId);
-    tasks.attach(tabId, res.task_id, filename || title || t('video'));
+    tasks.attach(tabId, res.task_id, filename || title || t('video'), !!res.draft_id, true);
     sniffer.markVariantSent(item.tabId, item.mediaKey, selection.variant_id);
     flashSuccessBadge();
 
-    if (configure) {
+    if (configure && !res.draft_id) {
       await native.uiOpen({ view: 'tasks', task_id: res.task_id }).catch(() => {});
     }
-    return { ok: true, task_id: res.task_id };
+    return { ok: true, ...res };
   } catch (err) {
     if (err instanceof NativeRpcError) {
       return { ok: false, error: { code: err.code, message: err.message, retryable: err.retryable } };
@@ -384,14 +400,27 @@ native.onRulesSync((sync) => {
 
 let settingsRev = -1;
 native.onEvent(event => {
+  if (event.type === 'draft.retry' && isHttpUrl(event.payload.url)) {
+    const { id, url } = event.payload;
+    interception.allowNextChromeDownload(url);
+    void chrome.downloads.download({ url }).then(() => native.draftRetried(id,true), () => native.draftRetried(id,false)).catch(() => {});
+  }
+  if (event.type === 'draft.removed') {
+    tasks.removeDraft(event.payload.id, event.payload.confirmed);
+    void refreshActiveTabBadge();
+  }
   if (event.type === 'media.resolve.updated') sessions.update(event.payload);
-  if (event.type === 'media.task.updated') tasks.update(event.payload);
+  if (event.type === 'media.task.updated') {
+    const waiting = tasks.isWaiting(event.payload.id);
+    tasks.update(event.payload);
+    if (waiting) void refreshActiveTabBadge();
+  }
   if (event.type === 'settings.updated' && event.payload.rev > settingsRev) {
     const { rev, locale, media_preferences: prefs } = event.payload;
     settingsRev = rev;
     const preset = prefs.quality_preset;
     const height = /4k/i.test(preset) ? 2160 : Number(/\d{3,4}/.exec(preset)?.[0]);
-    void saveSettings({ locale, backendLocale: locale, mediaPreferences: prefs, qualityHeight: prefs.max_height ?? (height || 1080),
+    void saveSettings({ locale, backendLocale: locale, mediaPreferences: prefs, qualityHeight: prefs.max_height ?? (height || (preset === 'save' ? 720 : preset === 'best' ? 0 : 1080)),
       preferFps60: prefs.prefer_fps60, preferHdr: prefs.prefer_hdr, container: prefs.default_container });
   }
 });
@@ -410,7 +439,7 @@ native.onStateChange(state => {
     void restored.then(() => {
       void interception.reconcilePendingHandoffs();
       void sessions.reconnect();
-      tasks.reconnect();
+      void tasks.reconnect().then(() => refreshActiveTabBadge());
     });
   }
   connected = state.status === 'connected';
@@ -423,6 +452,7 @@ sniffer.setOnTabMediaChanged(tabId => void broadcastTabMedia(tabId));
 
 interception.setCallbacks({
   onToast: (tabId, msg) => void sendToastToTab(tabId, msg),
+  attached: (tab, id, name, waiting) => tasks.attach(tab, id, name, waiting),
   onBadgeFlash: () => flashSuccessBadge(),
 });
 sniffer.registerWebRequestListeners();
@@ -494,6 +524,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     void submitMagnetDownload(native, info.linkUrl, { pageUrl, pageTitle })
       .then((tid) => {
         if (tid) {
+          tasks.attach(tabId, tid, t('magnetMenu'));
           flashSuccessBadge();
           void sendToastToTab(tabId, { text: t('downloading'), taskId: tid });
         }
@@ -502,11 +533,11 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
         void sendToastToTab(tabId, { text: t('offlineHelp') });
       });
   } else if (info.menuItemId === MENU_IDS.DOWNLOAD_LINK && info.linkUrl) {
-    void submitDirectDownloads(native, [{ url: info.linkUrl }], { pageUrl, pageTitle })
+    void submitDirectDownloads(native, [{ url: info.linkUrl }], { pageUrl, pageTitle, tabId, attach: tasks.attach.bind(tasks, tabId) })
       .then((ids) => {
         if (ids.length > 0) {
           flashSuccessBadge();
-          void sendToastToTab(tabId, { text: t('downloading'), taskId: ids[0] });
+          void sendToastToTab(tabId, { text: t(tasks.isWaiting(ids[0]) ? 'waiting' : 'downloading'), taskId: ids[0] });
         }
       })
       .catch(() => {
@@ -615,6 +646,7 @@ chrome.runtime.onMessage.addListener((rawMsg: ContentToSwMessage, sender, sendRe
         const known = frames.get(frameKey(mediaTab, target)) ?? sessions.get(mediaTab, target);
         const url = known?.url ?? (await chrome.tabs.get(mediaTab)).url ?? '';
         if (!isHttpUrl(url)) return { ok: false, error: 'UNSUPPORTED' };
+        if (rawMsg.cookies) await setSiteOverride(extractEtld1(url), { cookies: true });
         void sessions.start({ tabId: mediaTab, frameId: target, url, documentId: known?.documentId, generation: known?.generation ?? 0 }, rawMsg.retry);
         return { ok: true };
       }
@@ -639,14 +671,14 @@ chrome.runtime.onMessage.addListener((rawMsg: ContentToSwMessage, sender, sendRe
         const ids = await submitDirectDownloads(
           native,
           [{ url: rawMsg.url, filename: rawMsg.filename ?? null }],
-          { pageUrl: rawMsg.pageOrigin, pageTitle: rawMsg.pageTitle, mode: 'start' }
+          { pageUrl: rawMsg.pageOrigin, pageTitle: rawMsg.pageTitle, mode: 'start', tabId, attach: tasks.attach.bind(tasks, tabId) }
         );
         if (ids.length > 0) {
           flashSuccessBadge();
           const settings = await loadSettings();
           if (settings.toast.otherSends) {
             await sendToastToTab(tabId, {
-              text: t('downloading'),
+              text: t(tasks.isWaiting(ids[0]) ? 'waiting' : 'downloading'),
               filename: rawMsg.filename ?? undefined,
               taskId: ids[0],
             });
@@ -662,6 +694,7 @@ chrome.runtime.onMessage.addListener((rawMsg: ContentToSwMessage, sender, sendRe
           mode: 'start',
         });
         if (tid) {
+          tasks.attach(tabId, tid, t('magnetMenu'));
           flashSuccessBadge();
           const settings = await loadSettings();
           if (settings.toast.otherSends) {
@@ -707,7 +740,7 @@ chrome.runtime.onMessage.addListener((rawMsg: ContentToSwMessage, sender, sendRe
 
       case 'ui.open_pdm': {
         try {
-          const res = await native.uiOpen({ view: rawMsg.view ?? 'tasks', task_id: rawMsg.task_id ?? null });
+          const res = await native.uiOpen({ view: rawMsg.task_id && tasks.isWaiting(rawMsg.task_id) ? 'confirm' : rawMsg.view ?? 'tasks', task_id: rawMsg.task_id ?? null });
           return { ok: true, launched: res.launched };
         } catch (err) {
           return {
@@ -808,15 +841,20 @@ chrome.runtime.onMessage.addListener((rawMsg: ContentToSwMessage, sender, sendRe
       }
 
       case 'batch.submit': {
+        const failures: Array<{url:string;error?:string}> = [];
+        const sourceTab = Number(new URL(sender.url!).searchParams.get('tabId') ?? -1);
         const ids = await submitDirectDownloads(native, rawMsg.items, {
+          tabId: sourceTab, attach: tasks.attach.bind(tasks, sourceTab), failed:(url,error) => failures.push({url,error}),
           pageUrl: rawMsg.pageOrigin,
           pageTitle: rawMsg.pageTitle,
           mode: 'start',
         });
-        if (ids.length > 0) flashSuccessBadge();
-        return { ok: true, task_ids: ids };
+        if (ids.length > 0) {
+          flashSuccessBadge();
+          void sendToastToTab(sourceTab, { text: t(ids.some(id => tasks.isWaiting(id)) ? 'waiting' : 'downloading') });
+        }
+        return { ok: !failures.length, task_ids: ids, failures, error:failures[0]?.error };
       }
-
       default:
         return { ok: false };
     }

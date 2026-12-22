@@ -65,7 +65,7 @@ fn sample_new_task(dir: &std::path::Path, filename: &str, status: TaskStatus) ->
 }
 
 #[test]
-fn schema_pragmas_and_all_14_strict_tables_verified_on_disk() {
+fn schema_pragmas_and_all_15_strict_tables_verified_on_disk() {
     let dir = temp_dir("schema");
     let db_path = dir.join("pdm.sqlite3");
     let repo = DbRepository::open(&db_path).expect("open db");
@@ -109,6 +109,7 @@ fn schema_pragmas_and_all_14_strict_tables_verified_on_disk() {
     assert_eq!(
         tables,
         vec![
+            "download_drafts",
             "file_ops",
             "handoffs",
             "host_profiles",

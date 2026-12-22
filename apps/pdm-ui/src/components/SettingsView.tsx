@@ -53,7 +53,7 @@ function ProxyForm({ proxy, save }: { proxy: Settings['proxy']; save: (proxy: Se
 }
 
 export function SettingsView({ store }: { store: PdmStore }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { updateSettings: patch, settingsView, nav, settingsSection, density, setDensity, report } = store;
   const root = useRef<HTMLDivElement>(null);
   const [directory, setDirectory] = useState<string>();
@@ -90,6 +90,8 @@ export function SettingsView({ store }: { store: PdmStore }) {
         <p className="mt-3 mb-1">{t('defaultDir')}</p>
         <DirectoryField label={t('defaultDir')} value={directory ?? settings.default_dir} onChange={setDirectory} onError={report}
           onCommit={path => { setDirectory(undefined); if (path && path !== settings.default_dir) void patch({ default_dir: path }); }} />
+        <Toggle label={locale === 'zh-CN' ? '下载前显示确认窗口' : 'Confirm browser downloads'} value={settings.confirm_downloads ?? true} change={confirm_downloads => patch({ confirm_downloads })} />
+        <Toggle label={locale === 'zh-CN' ? '下载完成时通知我' : 'Notify when downloads finish'} value={settings.notify_on_complete ?? true} change={notify_on_complete => patch({ notify_on_complete })} />
         {numberSetting('max_tasks', t('maxTasks'), 64)}
         {numberSetting('max_connections', t('maxConnections'), 32)}
         {numberSetting('max_peers_per_torrent', t('maxPeers'), 200, 10)}
@@ -181,7 +183,7 @@ function AboutUpdates({ store, settings }: { store: PdmStore; settings: Settings
       <img src={hadmIcon} alt="" className="size-12 shrink-0 object-contain" />
       <div className="min-w-48 flex-1">
         <div className="flex flex-wrap items-center gap-2">
-          <strong title={t('brandFull')}>{t('brandShort')} v{status?.current_version ?? '1.1.3'}</strong>
+          <strong title={t('brandFull')}>{t('brandShort')} v{status?.current_version ?? '1.2.0'}</strong>
           {status && <span className="rounded-full bg-accent-tint px-2 py-0.5 text-meta text-accent-text">
             {t(status.install_mode === 'installer' ? 'updateInstaller' : 'updatePortable')}
           </span>}

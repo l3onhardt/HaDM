@@ -18,7 +18,6 @@ import type {
   SettingsView,
   SpeedPoint,
   Stats,
-  TaskCategory,
   TaskDetail,
   TorrentStats,
   WorkerInfo,
@@ -27,7 +26,16 @@ import type {
 import { ACTIVE_STATUSES } from '../types/ipc';
 import { encodeSegmentMap, SEGMENT_MAP_BYTES, setBinValue } from './segmentMap';
 
+import type { Rules, Preview, DestinationInput, DownloadDraft } from '../types/ipc';
+import { fullPath, previewLocal, defaultRouting } from './destination';
 export interface DaemonClient {
+  getRules(): Promise<{rev: number; value: Rules}>;
+  putRules(payload: Rules, rev: number): Promise<{rev: number; value: Rules}>;
+  destination(payload: DestinationInput): Promise<Preview>;
+  drafts(): Promise<DownloadDraft[]>;
+  draft(id: string): Promise<DownloadDraft>;
+  confirmDraft(id: string, payload: Partial<DownloadDraft> & { start: boolean; skip?: boolean; speed_limit_bps?: number }): Promise<Row>;
+  cancelDraft(id: string, browser?: boolean): Promise<void>;
   readonly isMock: boolean;
   pickDirectory(initialDir: string | null): Promise<string | null>;
   pickExecutable(tool: Tool): Promise<string | null>;
@@ -141,7 +149,32 @@ class MockDaemonClient implements DaemonClient {
   private listeners = new Set<(ev: WsEvent) => void>();
   private inspectedId: string | null = null;
   private settingsRev = 1;
+  private rules = { rev: 1, value: { categories: [], hosts: [], interception: {}, schedules: [] } as Rules };
+  async getRules() { return structuredClone(this.rules); }
+  async putRules(value: Rules, rev: number) {
+    if (rev !== this.rules.rev) throw new Error('REVISION_CONFLICT');
+    this.rules = { value, rev: rev + 1 };
+    return this.getRules();
+  }
+  async destination(payload: DestinationInput) { return previewLocal(payload, this.settings, this.rules.value); }
+  private pending = new Map<string, DownloadDraft>();
+  async drafts() { return [...this.pending.values()]; }
+  async draft(id: string) {
+    const d = this.pending.get(id);
+    if (!d) throw new Error('NOT_FOUND');
+    return d;
+  }
+  async confirmDraft(id: string, payload: Partial<DownloadDraft> & { start: boolean; skip?: boolean }) {
+    const draft = { ...await this.draft(id), ...payload };
+    const row = await this.addMockTask({ source: { type: 'http', url: 'https://' + draft.host }, filename: draft.filename,
+      category: draft.category, directory: draft.directory, start: payload.start, is_media: draft.is_media });
+    if (payload.skip) await this.patchSettings({ confirm_downloads: false });
+    this.pending.delete(id);
+    return row;
+  }
+  async cancelDraft(id: string) { this.pending.delete(id); }
   private settings: Settings = {
+    category_routing: defaultRouting, confirm_downloads: true, notify_on_complete: true,
     auto_check_updates: true,
     locale: 'zh-CN',
     clipboard_mode: 'smart',
@@ -208,7 +241,7 @@ class MockDaemonClient implements DaemonClient {
     return 'data:image/svg+xml;base64,' + btoa(poster);
   }
   private update: AppUpdateStatus = {
-    state: 'idle', current_version: '1.1.3', downloaded_bytes: 0, install_mode: 'portable', auto_check: true,
+    state: 'idle', current_version: '1.2.0', downloaded_bytes: 0, install_mode: 'portable', auto_check: true,
   };
   private publishUpdate(patch: Partial<AppUpdateStatus>) {
     this.update = { ...this.update, ...patch };
@@ -962,7 +995,7 @@ class MockDaemonClient implements DaemonClient {
   async getHealth(): Promise<Health> {
     return {
       api: 1,
-      version: '1.1.3',
+      version: '1.2.0',
       boot_id: '0195a001-boot-7000-8000-000000000001',
       state: 'ready',
       capabilities: [
@@ -1088,15 +1121,7 @@ class MockDaemonClient implements DaemonClient {
     const isDash = /\.mpd(\?|$)/i.test(trimmed);
     const baseName = decodeURIComponent(parsed.pathname.split('/').filter(Boolean).pop() || 'download.bin');
     const filename = isHls || isDash ? baseName.replace(/\.(m3u8|mpd)$/i, '.mp4') : baseName;
-    const ext = filename.split('.').pop()?.toLowerCase() ?? '';
-    let suggested_category: TaskCategory = 'other';
-    if (isHls || isDash || ['mp4', 'mkv', 'webm', 'mov'].includes(ext)) suggested_category = 'video';
-    else if (['mp3', 'm4a', 'flac', 'opus', 'wav'].includes(ext)) suggested_category = 'audio';
-    else if (['zip', '7z', 'rar', 'tar', 'gz', 'zst'].includes(ext)) suggested_category = 'archives';
-    else if (['exe', 'msi', 'iso', 'msix'].includes(ext)) suggested_category = 'software';
-    else if (['pdf', 'epub', 'docx'].includes(ext)) suggested_category = 'documents';
-    else if (['png', 'jpg', 'webp', 'svg'].includes(ext)) suggested_category = 'images';
-
+    const { destination } = await this.destination({ filename, url: trimmed, is_media: isHls || isDash });
     return {
       kind: isHls ? 'media_hls' : isDash ? 'media_dash' : 'http',
       filename,
@@ -1104,8 +1129,8 @@ class MockDaemonClient implements DaemonClient {
       resumable: true,
       mime: isHls ? 'application/vnd.apple.mpegurl' : isDash ? 'application/dash+xml' : 'application/octet-stream',
       protocol: 'h3',
-      suggested_category,
-      suggested_path: `${this.settings.default_dir}\\${suggested_category[0].toUpperCase()}${suggested_category.slice(1)}\\${filename}`,
+      suggested_category: destination.category,
+      suggested_path: fullPath(destination.directory, filename),
       media:
         isHls || isDash
           ? {
@@ -1158,6 +1183,7 @@ class MockDaemonClient implements DaemonClient {
       }
     }
     const filename = payload.filename || derivedName;
+    const {destination} = await this.destination({filename, url:urlStr, category:payload.category, directory:payload.directory, is_media:payload.is_media});
     const total = 1_480_000_000;
     const isStart = payload.start !== false;
     const workers: WorkerInfo[] =
@@ -1198,7 +1224,7 @@ class MockDaemonClient implements DaemonClient {
       integrity_state: isBt ? null : 'unverified',
       is_media: payload.is_media ?? false,
       status: isStart ? 'running' : 'paused',
-      category: payload.category ?? 'other',
+      category: destination.category,
       filename,
       host,
       done_bytes: isStart ? 80_000_000 : 0,
@@ -1219,10 +1245,10 @@ class MockDaemonClient implements DaemonClient {
       row,
       displayUrl: urlStr,
       realUrl: urlStr,
-      finalPath: `${payload.directory || this.settings.default_dir}\\${filename}`,
+      finalPath: fullPath(destination.directory, filename),
       mime: isBt ? 'application/x-bittorrent' : 'application/octet-stream',
       resumable: true,
-      maxConnections: payload.max_connections ?? this.settings.max_connections,
+      maxConnections: payload.max_connections ?? destination.max_connections ?? this.settings.max_connections,
       speedLimitBps: payload.speed_limit_Bps ?? null,
       headerNames: isBt ? [] : ['user-agent'],
       hasSecrets: false,
@@ -1455,6 +1481,26 @@ class MockDaemonClient implements DaemonClient {
 class TauriDaemonClient implements DaemonClient {
   readonly isMock = false;
   private mockClient: MockDaemonClient | null = null;
+  async getRules() {
+    if (await this.isExplicitMock()) return this.mockClient!.getRules();
+    return this.invokeCmd<{rev:number;value:Rules}>('daemon_rules');
+  }
+  async putRules(payload: Rules, rev: number) {
+    if (await this.isExplicitMock()) return this.mockClient!.putRules(payload, rev);
+    return this.invokeCmd<{rev:number;value:Rules}>('daemon_rules', { payload, rev });
+  }
+  async destination(payload: DestinationInput) {
+    if (await this.isExplicitMock()) return this.mockClient!.destination(payload);
+    return this.invokeCmd<Preview>('daemon_destination', {payload});
+  }
+  async drafts() { return this.invokeCmd<DownloadDraft[]>('daemon_drafts'); }
+  async draft(id: string) { return this.invokeCmd<DownloadDraft>('daemon_drafts', {id}); }
+  async confirmDraft(id: string, payload: Parameters<DaemonClient['confirmDraft']>[1]) {
+    return this.invokeCmd<Row>('daemon_drafts', {id, action: 'confirm', payload});
+  }
+  async cancelDraft(id: string, browser = false) {
+    await this.invokeCmd('daemon_drafts', {id, action: browser ? 'browser' : 'cancel'});
+  }
   private disconnected?: () => void;
   private mockCheckPromise: Promise<boolean> | null = null;
 

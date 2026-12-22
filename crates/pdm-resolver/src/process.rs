@@ -22,6 +22,12 @@ impl CookieFile {
             .domain()
             .filter(|_| url.scheme() == "https")
             .ok_or_else(|| io::Error::other("invalid cookie site"))?;
+        let parent = ["youtube.com", "bilibili.com"]
+            .into_iter()
+            .find(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
+        let scope = parent
+            .map(|d| format!(".{d}\tTRUE"))
+            .unwrap_or_else(|| format!("{host}\tFALSE"));
         let path = std::env::temp_dir().join(format!("pdm-{}.txt", uuid::Uuid::new_v4()));
         #[cfg(windows)]
         let file = {
@@ -70,10 +76,18 @@ impl CookieFile {
             if name.is_empty() || pair.chars().any(char::is_control) {
                 return Err(io::Error::other("invalid cookie"));
             }
-            writeln!(f, "{host}\tFALSE\t/\tTRUE\t0\t{name}\t{value}")?;
+            writeln!(f, "{scope}\t/\tTRUE\t0\t{name}\t{value}")?;
         }
         f.flush()?;
         Ok(guard)
+    }
+    pub fn for_page(url: &str, cookie: Option<&str>) -> io::Result<Option<Self>> {
+        cookie
+            .filter(|_| {
+                url::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.domain().is_some())
+            })
+            .map(|s| Self::new(url, s))
+            .transpose()
     }
     pub fn apply(&self, cmd: &mut Command) {
         cmd.arg("--cookies").arg(&self.path);
@@ -181,6 +195,19 @@ mod tests {
     use super::*;
     #[test]
     fn cookie_is_host_bound_and_deleted_on_drop() {
+        let scoped = CookieFile::for_page("https://www.bilibili.com/video/test", Some("sid=x"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&scoped.path)
+                .unwrap()
+                .contains(".bilibili.com\tTRUE\t/\tTRUE\t0\tsid\tx")
+        );
+        assert!(
+            CookieFile::for_page("http://example.org", Some("sid=x"))
+                .unwrap()
+                .is_none()
+        );
         let file = CookieFile::new("https://www.example.org/watch", "sid=test; x=1").unwrap();
         let path = file.path.clone();
         let text = std::fs::read_to_string(&path).unwrap();

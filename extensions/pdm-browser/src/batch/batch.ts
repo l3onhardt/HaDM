@@ -129,6 +129,11 @@ elSubmit.addEventListener('click', async () => {
   } satisfies ContentToSwMessage).catch(() => null);
   if (response?.ok) window.close();
   else {
+    if (response?.failures?.length) {
+      const failed = new Set(response.failures.map((item: {url:string}) => item.url));
+      for (const item of allLinks) item.selected = failed.has(item.url);
+      renderList();
+    }
     updateSummary();
     elSummary.textContent = errorText(response?.error);
   }

@@ -183,6 +183,8 @@ impl TransferSupervisor {
                 ..
             } if req.manifest_body.is_none() && *method != Some(pdm_ipc::WireHttpMethod::Post) => {
                 Some(pdm_ipc::StartMediaResolutionRequest {
+                    page_title: None,
+                    force_refresh: false,
                     url: url.clone(),
                     headers: headers.clone(),
                     captured: None,
@@ -249,6 +251,7 @@ impl TransferSupervisor {
             .insert(request_id.clone(), (pid, tx));
 
         let settings = self.app.get_settings().value;
+        let probe_url = url.clone();
         let cmd = TransferCommand::Probe {
             request_id: request_id.clone(),
             url,
@@ -302,7 +305,7 @@ impl TransferSupervisor {
         {
             return self.probe_page(page).await;
         }
-        Ok(self.app.enrich_probe_suggestions(res))
+        Ok(self.app.enrich_probe_suggestions(res, &probe_url))
     }
 
     /// Spawns the supervisor background loop that dispatches queued tasks and forwards live

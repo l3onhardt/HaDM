@@ -109,6 +109,30 @@ mod win_impl {
             })
         }
 
+        pub fn notify(&self, title: &str, body: &str, is_error: bool) {
+            use windows_sys::Win32::UI::Shell::{NIF_INFO, NIIF_ERROR, NIIF_INFO, NIM_MODIFY};
+            let mut data: NOTIFYICONDATAW = unsafe { zeroed() };
+            data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            data.hWnd = self.hwnd.load(Ordering::SeqCst) as HWND;
+            data.uID = 1;
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = if is_error { NIIF_ERROR } else { NIIF_INFO };
+            for (dst, s) in [
+                (&mut data.szInfoTitle[..], title),
+                (&mut data.szInfo[..], body),
+            ] {
+                let mut pos = 0;
+                for c in s.chars() {
+                    if pos + c.len_utf16() >= dst.len() {
+                        break;
+                    }
+                    pos += c.encode_utf16(&mut dst[pos..]).len();
+                }
+            }
+            unsafe {
+                Shell_NotifyIconW(NIM_MODIFY, &data);
+            }
+        }
         pub fn set_locale(&self, locale: pdm_ipc::Locale) {
             unsafe {
                 PostMessageW(
@@ -314,7 +338,11 @@ mod win_impl {
             WM_TRAY_CALLBACK => {
                 let event = (lparam as u32) & 0xFFFF;
                 match event {
-                    NIN_SELECT | NIN_KEYSELECT_EVENT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK
+                    | NIN_SELECT
+                    | NIN_KEYSELECT_EVENT
+                    | WM_LBUTTONUP
+                    | WM_LBUTTONDBLCLK => {
                         send_action(TrayAction::Show);
                     }
                     WM_CONTEXTMENU | WM_RBUTTONUP if event == WM_CONTEXTMENU || !VERSION4.get() => {

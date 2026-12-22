@@ -92,6 +92,11 @@ export function prepareOutgoingFrame<TType extends string, TPayload>(
 
   let byteLen = encoder.encode(JSON.stringify(req)).byteLength;
   if (byteLen > FRAME_LIMITS.EXT_TO_HOST_MAX_BYTES && maybeManifest && typeof maybeManifest === 'object') {
+    if ('tracks' in maybeManifest) {
+      delete maybeManifest.tracks;
+      delete maybeManifest.hint;
+      byteLen = encoder.encode(JSON.stringify(req)).byteLength;
+    }
     if ('captured' in maybeManifest) {
       delete maybeManifest.captured;
       byteLen = encoder.encode(JSON.stringify(req)).byteLength;
@@ -114,15 +119,22 @@ export function prepareOutgoingFrame<TType extends string, TPayload>(
 }
 
 export const CAPABILITIES = [
+  'download.draft', 'download.confirm',
   'media.resolve.start', 'media.resolve.status', 'media.resolve.cancel', 'media.resolve.download',
   'media.task.status', 'media.task.reveal', 'media.resolve.updated', 'media.task.updated', 'settings.updated',
 ];
 
 export class NativeClient {
+  private capabilities = new Set<string>();
+  supports(name: string) { return this.capabilities.has(name); }
   private eventHandler?: (event: NativeEvent) => void;
   onEvent(handler: (event: NativeEvent) => void) { this.eventHandler = handler; }
 
-  resolveStart(payload: { url: string; headers?: HttpHeaders; captured?: unknown }): Promise<MediaResolution> {
+  resolveStart(payload: { url: string; headers?: HttpHeaders; captured?: unknown; force_refresh?: boolean; page_title?: string }): Promise<MediaResolution> {
+    if (!this.supports('download.draft')) {
+      const { url, headers, captured } = payload;
+      return this.request('media.resolve.start', { url, headers, captured });
+    }
     return this.request('media.resolve.start', payload);
   }
   resolveStatus(resolution_id: string): Promise<MediaResolution> {
@@ -131,9 +143,10 @@ export class NativeClient {
   resolveCancel(resolution_id: string): Promise<MediaResolution> {
     return this.request('media.resolve.cancel', { resolution_id });
   }
-  resolveDownload(payload: ResolvedDownload): Promise<{ task_id: string }> {
-    return this.request('media.resolve.download', payload);
+  resolveDownload(payload: ResolvedDownload): Promise<{ task_id: string; draft_id?: string }> {
+    return this.request('media.resolve.download', this.supports('download.draft') ? { confirm: true, ...payload } : payload);
   }
+  draftRetried(task_id: string, success: boolean) { return this.request('draft.retried', { task_id, success }); }
   taskStatus(task_id: string): Promise<TaskRow> {
     return this.request('media.task.status', { task_id });
   }
@@ -225,6 +238,7 @@ export class NativeClient {
   }
 
   private applyWelcome(welcome: WelcomePayload): void {
+    this.capabilities = new Set(welcome.capabilities ?? []);
     if (welcome.running) {
       this.reconnectAttempt = 0;
       this.updateState({
@@ -262,6 +276,7 @@ export class NativeClient {
   }
 
   private handleDisconnect(): void {
+    this.capabilities.clear();
     const rawErr = chrome.runtime.lastError?.message;
     const { status, code } = classifyDisconnectError(rawErr);
     this.port = null;
@@ -312,7 +327,7 @@ export class NativeClient {
       return;
     }
 
-    if (msg.id === null && msg.payload && msg.type?.endsWith('.updated') && CAPABILITIES.includes(msg.type)) {
+    if (msg.id === null && msg.payload && (msg.type === 'draft.retry' || msg.type === 'draft.removed' || msg.type?.endsWith('.updated') && CAPABILITIES.includes(msg.type))) {
       this.eventHandler?.(raw as NativeEvent);
     }
     if (typeof msg.id !== 'string') return;
@@ -329,7 +344,8 @@ export class NativeClient {
         details: {},
       }) as WireError;
       if (wireErr.code === 'DAEMON_DRAINING') {
-        this.updateState({ status: 'daemon_offline', explicitlyQuit: true, lastErrorCode: wireErr.code });
+        this.updateState({ status: 'daemon_offline', explicitlyQuit: false, lastErrorCode: wireErr.code });
+        this.scheduleReconnect();
       }
       entry.reject(new NativeRpcError(wireErr));
       return;
@@ -432,12 +448,12 @@ export class NativeClient {
     return this.request('media.probe', payload);
   }
 
-  async mediaDownload(payload: BrowserMediaPayload, idempotencyId?: string): Promise<{ task_id: string }> {
-    return this.request('media.download', payload, idempotencyId);
+  async mediaDownload(payload: BrowserMediaPayload, idempotencyId?: string): Promise<{ task_id: string; draft_id?: string }> {
+    return this.request('media.download', this.supports('download.draft') ? { confirm: true, ...payload } : payload, idempotencyId);
   }
 
-  async downloadCreate(payload: DownloadCreatePayload, idempotencyId?: string): Promise<{ task_ids: string[] }> {
-    return this.request('download.create', payload, idempotencyId);
+  async downloadCreate(payload: DownloadCreatePayload, idempotencyId?: string): Promise<{ task_ids: string[]; draft_ids?: string[]; results?: Array<{ index: number; task_id?: string; draft_id?: string; filename?: string; error?: WireError }> }> {
+    return this.request('download.create', this.supports('download.draft') ? { confirm: true, ...payload } : payload, idempotencyId);
   }
 
   async uiOpen(payload: UiOpenPayload): Promise<{ launched: boolean }> {

@@ -31,6 +31,46 @@ struct MediaTransport {
     inner: Arc<dyn HttpTransport>,
 }
 
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+    struct Inspect;
+    impl HttpTransport for Inspect {
+        fn execute(&self, r: HttpRequest) -> Op<'_, pdm_net::HttpResponse> {
+            for header in [http::header::AUTHORIZATION, http::header::COOKIE] {
+                assert_eq!(
+                    r.headers.contains_key(header),
+                    r.url.host_str() == Some("origin.example")
+                );
+            }
+            Box::pin(async { Err(Fault::unsupported_source("offline fixture")) })
+        }
+    }
+    #[tokio::test]
+    async fn playlists_segments_and_keys_scope_credentials() {
+        let origin = Url::parse("https://origin.example/main.m3u8").unwrap();
+        let transport = MediaTransport {
+            origin,
+            inner: Arc::new(Inspect),
+        };
+        for host in ["origin.example", "other.example"] {
+            for file in [
+                "child.m3u8",
+                "init.mp4",
+                "video.m4s",
+                "segment.ts",
+                "aes.key",
+            ] {
+                let mut request =
+                    HttpRequest::get(Url::parse(&format!("https://{host}/{file}")).unwrap());
+                for header in [http::header::AUTHORIZATION, http::header::COOKIE] {
+                    request.headers.insert(header, "secret".parse().unwrap());
+                }
+                let _ = transport.execute(request).await;
+            }
+        }
+    }
+}
 impl HttpTransport for MediaTransport {
     fn execute(&self, mut request: HttpRequest) -> Op<'_, pdm_net::HttpResponse> {
         pdm_net::strip_cross_origin_headers(&mut request.headers, &self.origin, &request.url);

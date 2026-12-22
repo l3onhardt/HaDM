@@ -5,7 +5,7 @@
 
 export const NATIVE_HOST_NAME = 'com.pdm.native_host';
 export const PROTOCOL_VERSION = 1 as const;
-export const EXTENSION_VERSION = '1.1.3';
+export const EXTENSION_VERSION = '1.2.0';
 
 /** Asymmetric Native Messaging caps (protocol-and-ipc.md §5.1, D9). */
 export const FRAME_LIMITS = {
@@ -41,8 +41,9 @@ export const RPC_TIMEOUTS_MS = {
   'media.task.reveal': 5_000,
   'media.probe': 12_000,
   'media.download': 10_000,
-  'download.create': 10_000,
-  'ui.open': 3_000,
+  'draft.retried': 5_000,
+  'download.create': 60_000,
+  'ui.open': 10_000,
   'rules.ack': 2_000,
 } as const;
 

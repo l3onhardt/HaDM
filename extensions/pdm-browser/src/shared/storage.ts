@@ -205,6 +205,15 @@ export async function loadSentTasks(): Promise<SentTaskRecord[]> {
 }
 
 let historyQueue = Promise.resolve();
+export function removeSentTask(id: string) {
+  const write = historyQueue.then(async () => {
+    const next = (await loadSentTasks()).filter(t => t.task_id !== id);
+    await chrome.storage.session.set({ 'sent.tasks': next });
+    return next;
+  });
+  historyQueue = write.then(() => {}, () => {});
+  return write;
+}
 export function recordSentTask(rec: SentTaskRecord): Promise<SentTaskRecord[]> {
   const write = historyQueue.then(async () => {
     const list = await loadSentTasks();

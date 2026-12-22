@@ -1,5 +1,5 @@
 use crate::{Result, model::MediaPlan, tools};
-use pdm_net::{HttpRequest, HttpTransport, ReqwestTransport};
+use pdm_net::{HttpRequest, HttpTransport};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -46,6 +46,9 @@ pub fn deadline(plan: &MediaPlan) -> u64 {
 }
 type Slot = Arc<Mutex<Option<(u64, Result<MediaPlan>)>>>;
 static CACHE: LazyLock<Mutex<HashMap<[u8; 32], Slot>>> = LazyLock::new(Default::default);
+pub async fn invalidate(key: [u8; 32]) {
+    CACHE.lock().await.remove(&key);
+}
 pub async fn cached(
     key: [u8; 32],
     fetch: impl Future<Output = Result<MediaPlan>>,
@@ -79,7 +82,7 @@ pub async fn cached(
         .ok()
         .and_then(|p| p.expires_ms)
         .unwrap_or_else(|| now() + 15000);
-    if !matches!(&result,Err(e) if e.code=="CANCELED") {
+    if result.is_ok() {
         *entry = Some((until, result.clone()));
     }
     result
@@ -99,8 +102,9 @@ fn mime(data: &[u8]) -> Option<&'static str> {
 fn thumbnails() -> std::path::PathBuf {
     tools::root().join("cache").join("thumbnails")
 }
-pub async fn thumbnail(url: &str) -> Option<String> {
-    let transport = ReqwestTransport::new(Default::default()).ok()?;
+pub async fn thumbnail(url: &str, config: Option<&pdm_ipc::ProxyConfig>) -> Option<String> {
+    let transport =
+        crate::proxy::transport(crate::proxy::effective(config, url).as_deref()).ok()?;
     let mut request = HttpRequest::get(Url::parse(url).ok()?);
     if request
         .url
@@ -161,6 +165,19 @@ pub async fn read_thumbnail(id: &str) -> Option<(&'static str, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_lookup_can_be_retried() {
+        assert!(
+            cached([80; 32], async { Err(crate::error("AUTH_EXPIRED")) })
+                .await
+                .is_err()
+        );
+        assert!(
+            cached([80; 32], async { Ok(MediaPlan::default()) })
+                .await
+                .is_ok()
+        );
+    }
     #[tokio::test]
     async fn single_flight_and_signed_deadline() {
         let count = std::sync::atomic::AtomicUsize::new(0);

@@ -7,12 +7,12 @@
 <a id="install"></a>
 ## 安装与校验
 
-从 [v1.1.3 发行页](https://github.com/l3onhardt/HaDM/releases/tag/v1.1.3) 下载 `HaDM-1.1.3-Setup-x64.exe` 与同名 `.sha256` 文件。GitHub 自动生成的 Source code 压缩包供开发者使用。此版本的 EXE 未做 Windows 代码签名，系统可能提示发布者未知。
+从 [v1.2.0 发行页](https://github.com/l3onhardt/HaDM/releases/tag/v1.2.0) 下载 `HaDM-1.2.0-Setup-x64.exe` 与同名 `.sha256` 文件。GitHub 自动生成的 Source code 压缩包供开发者使用。此版本的 EXE 未做 Windows 代码签名，系统可能提示发布者未知。
 
 在两个文件所在的目录打开 PowerShell，执行以下命令。结果为 `True` 表示文件与发布的摘要一致。若显示 `False`，请重新下载并核对版本。
 
 ```powershell
-$file = 'HaDM-1.1.3-Setup-x64.exe'
+$file = 'HaDM-1.2.0-Setup-x64.exe'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw).Trim() -split '\s+')[0]
 (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $expected
 ```

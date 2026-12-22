@@ -30,9 +30,11 @@ use tokio::sync::broadcast;
 use url::Url;
 use uuid::Uuid;
 
-use crate::rules_engine::{
-    effective_speed_limit, redact_display_url, resolve_category, sanitize_filename,
-};
+use pdm_ipc::{ConfirmDraft, DownloadDraft};
+mod drafts;
+use crate::destination::{self, Input, resolve_destination};
+use crate::rules_engine::{effective_speed_limit, redact_display_url, sanitize_filename};
+pub use drafts::DraftSource;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -194,7 +196,13 @@ struct StoredSourceMeta {
 /// Internal broadcast envelope for `/api/v1/events` & `/api/v1/native` subscribers.
 #[derive(Clone, Debug)]
 pub enum BroadcastEvent {
+    BrowserStarted(String),
     Media(Option<String>, WsEventPayload),
+    BrowserRetry {
+        connection: String,
+        id: String,
+        url: String,
+    },
     Durable {
         seq: u64,
         catalog_rev: u64,
@@ -236,6 +244,8 @@ struct RuntimeState {
     session_rx_bytes: u64,
     live: HashMap<String, LiveTaskTelemetry>,
     extensions: HashMap<String, ExtensionStatus>,
+    returning: HashMap<String, (String, tokio::sync::oneshot::Sender<bool>)>,
+    canceling: std::collections::HashSet<String>,
     capabilities: Vec<String>,
     next_queue_pos: i64,
 }
@@ -281,6 +291,7 @@ impl Default for ListTasksQuery {
 /// Durable SQLite + DPAPI backed daemon state + bounded live telemetry + event broadcaster.
 pub struct DaemonApp {
     pub(crate) updates: crate::update::UpdateManager,
+    pub draft_focus_failed: tokio::sync::broadcast::Sender<String>,
     pub(crate) queue_changed: tokio::sync::Notify,
     boot_id: String,
     db: Mutex<DbRepository>,
@@ -318,6 +329,9 @@ impl DaemonApp {
             let defaults = SettingsConfig {
                 default_dir: default_dir.to_string_lossy().into_owned(),
                 auto_check_updates: true,
+                confirm_downloads: true,
+                notify_on_complete: true,
+                category_routing: Default::default(),
                 strict_http_resume: false,
                 max_tasks: 4,
                 max_connections: 8,
@@ -339,13 +353,13 @@ impl DaemonApp {
             };
             let json = serde_json::to_string(&defaults).unwrap_or_else(|_| "{}".to_string());
             let meta = repo.meta()?;
-            let _ = repo.save_settings(meta.settings_rev, &json, None);
+            repo.save_settings(meta.settings_rev, &json, None)?;
         }
         if repo.get_rules()?.is_none() {
             let defaults = RulesConfig::default();
             let json = serde_json::to_string(&defaults).unwrap_or_else(|_| "{}".to_string());
             let meta = repo.meta()?;
-            let _ = repo.save_rules(meta.rules_rev, &json);
+            repo.save_rules(meta.rules_rev, &json)?;
         }
         let _ = repo.shrink_memory();
 
@@ -359,6 +373,8 @@ impl DaemonApp {
             session_rx_bytes: 0,
             live: HashMap::new(),
             extensions: HashMap::new(),
+            returning: Default::default(),
+            canceling: Default::default(),
             capabilities,
             next_queue_pos: now_ms() as i64,
         };
@@ -367,6 +383,7 @@ impl DaemonApp {
             boot_id,
             updates: Default::default(),
             db: Mutex::new(repo),
+            draft_focus_failed: broadcast::channel(16).0,
             queue_changed: Default::default(),
             rt: RwLock::new(rt),
             events_tx,
@@ -597,12 +614,26 @@ impl DaemonApp {
 
     fn load_settings_locked(db: &DbRepository) -> SettingsConfig {
         db.get_settings()
+            .inspect_err(|e| tracing::error!(error=%e, "Cannot read settings"))
             .ok()
             .flatten()
-            .and_then(|r| serde_json::from_str(&r.value_json).ok())
+            .and_then(|r| {
+                serde_json::from_str(&r.value_json)
+                    .inspect_err(|e| {
+                        tracing::error!(
+                            line = e.line(),
+                            column = e.column(),
+                            "Cannot parse stored settings"
+                        )
+                    })
+                    .ok()
+            })
             .unwrap_or_else(|| SettingsConfig {
-                default_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                default_dir: destination::downloads_dir().to_string_lossy().into_owned(),
                 auto_check_updates: true,
+                confirm_downloads: true,
+                notify_on_complete: true,
+                category_routing: Default::default(),
                 strict_http_resume: false,
                 max_tasks: 4,
                 max_connections: 8,
@@ -626,9 +657,20 @@ impl DaemonApp {
 
     fn load_rules_locked(db: &DbRepository) -> RulesConfig {
         db.get_rules()
+            .inspect_err(|e| tracing::error!(error=%e, "Cannot read rules"))
             .ok()
             .flatten()
-            .and_then(|r| serde_json::from_str(&r.value_json).ok())
+            .and_then(|r| {
+                serde_json::from_str(&r.value_json)
+                    .inspect_err(|e| {
+                        tracing::error!(
+                            line = e.line(),
+                            column = e.column(),
+                            "Cannot parse stored rules"
+                        )
+                    })
+                    .ok()
+            })
             .unwrap_or_default()
     }
 
@@ -747,8 +789,19 @@ impl DaemonApp {
                 let filename = extract_magnet_display_name(&uri)
                     .map(|n| sanitize_filename(&n))
                     .unwrap_or_else(|| "torrent-download".to_string());
-                let suggested_path = PathBuf::from(&settings.default_dir)
-                    .join(&filename)
+                let out = resolve_destination(
+                    Input {
+                        filename: &filename,
+                        host: Some("bittorrent"),
+                        mime: Some("application/x-bittorrent"),
+                        ..Default::default()
+                    },
+                    &settings,
+                    &rules,
+                );
+                let suggested_path = out
+                    .directory
+                    .join(&out.filename)
                     .to_string_lossy()
                     .into_owned();
                 Ok(ProbeInfo {
@@ -760,7 +813,7 @@ impl DaemonApp {
                     mime: Some("application/x-bittorrent".to_string()),
                     protocol: Some(WireProtocol::Bt),
                     media: None,
-                    suggested_category: WireCategory::Other,
+                    suggested_category: out.category,
                     suggested_path,
                 })
             }
@@ -771,8 +824,19 @@ impl DaemonApp {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("torrent-download");
                 let filename = sanitize_filename(raw_name);
-                let suggested_path = PathBuf::from(&settings.default_dir)
-                    .join(&filename)
+                let out = resolve_destination(
+                    Input {
+                        filename: &filename,
+                        host: Some("bittorrent"),
+                        mime: Some("application/x-bittorrent"),
+                        ..Default::default()
+                    },
+                    &settings,
+                    &rules,
+                );
+                let suggested_path = out
+                    .directory
+                    .join(&out.filename)
                     .to_string_lossy()
                     .into_owned();
                 Ok(ProbeInfo {
@@ -784,7 +848,7 @@ impl DaemonApp {
                     mime: Some("application/x-bittorrent".to_string()),
                     protocol: Some(WireProtocol::Bt),
                     media: None,
-                    suggested_category: WireCategory::Other,
+                    suggested_category: out.category,
                     suggested_path,
                 })
             }
@@ -845,11 +909,19 @@ impl DaemonApp {
                 } else {
                     (WireTaskKind::Http, None, None)
                 };
-                let category = resolve_category(&rules, host, mime.as_deref(), &filename);
-                let suggested_path = PathBuf::from(&settings.default_dir)
-                    .join(&filename)
-                    .to_string_lossy()
-                    .into_owned();
+                let out = resolve_destination(
+                    Input {
+                        host,
+                        mime: mime.as_deref(),
+                        filename: &filename,
+                        is_media: media.is_some(),
+                        ..Default::default()
+                    },
+                    &settings,
+                    &rules,
+                );
+                let category = out.category;
+                let suggested_path = out.directory.join(&filename).to_string_lossy().into_owned();
                 Ok(ProbeInfo {
                     thumbnail_id: None,
                     kind,
@@ -866,19 +938,26 @@ impl DaemonApp {
         }
     }
 
-    pub fn enrich_probe_suggestions(&self, mut info: ProbeInfo) -> ProbeInfo {
-        let db = self.db.lock().unwrap();
-        let settings = Self::load_settings_locked(&db);
-        let rules = Self::load_rules_locked(&db);
-        let filename = sanitize_filename(&info.filename);
-        let category = resolve_category(&rules, None, info.mime.as_deref(), &filename);
-        let suggested_path = PathBuf::from(&settings.default_dir)
-            .join(&filename)
+    pub fn enrich_probe_suggestions(&self, mut info: ProbeInfo, url: &str) -> ProbeInfo {
+        let parsed = Url::parse(url).ok();
+        let out = resolve_destination(
+            Input {
+                host: parsed.as_ref().and_then(Url::host_str),
+                mime: info.mime.as_deref(),
+                filename: &info.filename,
+                is_media: info.media.is_some(),
+                ..Default::default()
+            },
+            &self.get_settings().value,
+            &self.get_rules().value,
+        );
+        info.suggested_path = out
+            .directory
+            .join(&out.filename)
             .to_string_lossy()
             .into_owned();
-        info.filename = filename;
-        info.suggested_category = category;
-        info.suggested_path = suggested_path;
+        info.filename = out.filename;
+        info.suggested_category = out.category;
         info
     }
 
@@ -1063,8 +1142,12 @@ impl DaemonApp {
         self.get_task_detail(id)
     }
 
-    pub fn create_task(&self, req: CreateTaskRequest, from_browser: bool) -> Result<TaskRow, ApiError> {
-        self.create_for_profile(req, from_browser, None)
+    pub fn create_task(
+        &self,
+        req: CreateTaskRequest,
+        from_browser: bool,
+    ) -> Result<TaskRow, ApiError> {
+        self.create_for_profile(req, from_browser, None, None)
     }
 
     pub(crate) fn create_for_profile(
@@ -1072,7 +1155,11 @@ impl DaemonApp {
         req: CreateTaskRequest,
         from_browser: bool,
         profile: Option<&str>,
+        confirm: Option<ConfirmDraft>,
     ) -> Result<TaskRow, ApiError> {
+        if let Some(dir) = &req.directory {
+            destination::validate_dir(dir)?;
+        }
         let (url, method, headers, post_body_base64, torrent_base64, kind, inferred_name) =
             match req.source {
                 WireSource::Http {
@@ -1167,7 +1254,10 @@ impl DaemonApp {
             path.ends_with(".m3u8") || path.ends_with(".mpd")
         }));
         let row = self.insert_task_record(
-            Uuid::now_v7().hyphenated().to_string(),
+            confirm
+                .as_ref()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| Uuid::now_v7().to_string()),
             url,
             method,
             headers,
@@ -1195,6 +1285,8 @@ impl DaemonApp {
             None,
             profile.map(String::from),
             from_browser,
+            req.conflict,
+            confirm,
             None,
         )?;
 
@@ -1236,7 +1328,7 @@ impl DaemonApp {
         from_browser: bool,
         submission: Option<(&str, &str)>,
     ) -> Result<TaskRow, ApiError> {
-        self.submit_selected(req, from_browser, submission, None)
+        self.submit_selected(req, from_browser, submission, None, None)
     }
 
     pub(crate) fn submit_selected(
@@ -1245,9 +1337,13 @@ impl DaemonApp {
         from_browser: bool,
         submission: Option<(&str, &str)>,
         resolved: Option<Box<pdm_ipc::ResolvedSource>>,
+        confirm: Option<ConfirmDraft>,
     ) -> Result<TaskRow, ApiError> {
-        let id = Uuid::now_v7().hyphenated().to_string();
-        let receipt = if let Some((profile, key)) = submission {
+        let id = confirm
+            .as_ref()
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
+        let receipt = if let Some((profile, key)) = submission.filter(|_| confirm.is_none()) {
             let db = self.db.lock().unwrap();
             let payload = if resolved.is_some() {
                 serde_json::to_vec(&(&req, &resolved))
@@ -1354,7 +1450,7 @@ impl DaemonApp {
             true,
             req.filename,
             req.directory,
-            req.category.or(Some(WireCategory::Video)),
+            req.category,
             req.priority.unwrap_or(0),
             req.max_connections,
             req.speed_limit_bps.flatten(),
@@ -1367,6 +1463,8 @@ impl DaemonApp {
                 .filter(|_| from_browser)
                 .map(|(p, _)| p.to_owned()),
             from_browser,
+            req.conflict,
+            confirm,
             receipt,
         )
     }
@@ -1374,7 +1472,7 @@ impl DaemonApp {
     #[allow(clippy::too_many_arguments)]
     fn build_new_task_record(
         &self,
-        db: &DbRepository,
+        mime: Option<String>,
         id: String,
         url: String,
         method: Option<WireHttpMethod>,
@@ -1457,20 +1555,37 @@ impl DaemonApp {
             });
             (host, inferred_name)
         };
-        let filename = sanitize_filename(&inferred_name);
-
-        let settings = Self::load_settings_locked(db);
-        let rules = Self::load_rules_locked(db);
-        let category = category_opt
-            .unwrap_or_else(|| resolve_category(&rules, host.as_deref(), None, &filename));
-        let dir = directory_opt.unwrap_or_else(|| settings.default_dir.clone());
-        let base_final_path = PathBuf::from(&dir).join(&filename);
-        // Ensure unique final_path in SQLite when `conflict=rename` (default)
-        let final_path = resolve_unique_db_path(db, &base_final_path)?;
-        let task_id = pdm_core::task::task_id_from_str(&id).map_err(|_| ApiError::invalid_state("Invalid task ID"))?;
-        let part_path = pdm_storage::path_util::task_staging_paths(&final_path, &task_id)
-            .part.to_string_lossy().into_owned();
-
+        let original = resolved
+            .as_ref()
+            .and_then(|r| Url::parse(&r.original_url).ok());
+        let host = original
+            .as_ref()
+            .and_then(Url::host_str)
+            .map(String::from)
+            .or(host);
+        let settings = self.get_settings().value;
+        destination::validate_settings(&settings)?;
+        let out = resolve_destination(
+            Input {
+                host: host.as_deref(),
+                mime: mime.as_deref(),
+                filename: &inferred_name,
+                is_media,
+                category: category_opt,
+                directory: directory_opt.as_deref(),
+            },
+            &settings,
+            &self.get_rules().value,
+        );
+        let filename = out.filename;
+        let category = out.category;
+        let max_connections = match (max_connections, out.max_connections) {
+            (Some(requested), Some(cap)) => Some(requested.min(cap)),
+            (a, b) => a.or(b),
+        };
+        destination::validate_dir(&out.directory.to_string_lossy())?;
+        destination::preflight(&out.directory)?;
+        let final_path = out.directory.join(&filename);
         let header_names = headers
             .as_ref()
             .map(|h| h.present_names())
@@ -1531,6 +1646,7 @@ impl DaemonApp {
             TaskStatus::Paused
         };
 
+        let part_path = part_for(&id, &final_path)?;
         Ok(NewTask {
             id,
             kind: Self::wire_to_core_kind(kind),
@@ -1546,7 +1662,7 @@ impl DaemonApp {
                 .unwrap_or(&filename)
                 .to_string(),
             host,
-            mime: None,
+            mime,
             final_path: final_path.to_string_lossy().into_owned(),
             part_path,
             priority,
@@ -1594,8 +1710,41 @@ impl DaemonApp {
         resolved: Option<Box<pdm_ipc::ResolvedSource>>,
         profile_id: Option<String>,
         from_browser: bool,
+        conflict: Option<pdm_ipc::WireConflictPolicy>,
+        confirm: Option<ConfirmDraft>,
         receipt: Option<DbIdempotencyRecord>,
     ) -> Result<TaskRow, ApiError> {
+        let mut new_task = self.build_new_task_record(
+            confirm.as_ref().and_then(|c| c.mime.clone()),
+            id,
+            url,
+            method,
+            headers,
+            post_body_base64,
+            manifest_body,
+            manifest_format,
+            audio_url,
+            video_size,
+            audio_size,
+            container_hint,
+            torrent_base64,
+            selection,
+            kind,
+            is_media,
+            filename_opt,
+            directory_opt,
+            category_opt,
+            priority,
+            max_connections,
+            speed_limit_bps,
+            start,
+            expected_sha256,
+            chunk_sha256,
+            media,
+            resolved,
+            profile_id,
+            from_browser,
+        )?;
         let (row, seq, catalog_rev) = {
             let mut db = self.db.lock().unwrap();
             if let Some(rec) = &receipt {
@@ -1625,38 +1774,15 @@ impl DaemonApp {
                     }
                 }
             }
-            let new_task = self.build_new_task_record(
-                &db,
-                id,
-                url,
-                method,
-                headers,
-                post_body_base64,
-                manifest_body,
-                manifest_format,
-                audio_url,
-                video_size,
-                audio_size,
-                container_hint,
-                torrent_base64,
-                selection,
-                kind,
-                is_media,
-                filename_opt,
-                directory_opt,
-                category_opt,
-                priority,
-                max_connections,
-                speed_limit_bps,
-                start,
-                expected_sha256,
-                chunk_sha256,
-                media,
-                resolved,
-                profile_id,
-                from_browser,
+            if confirm.is_some() && self.rt.read().unwrap().returning.contains_key(&new_task.id) {
+                return Err(ApiError::invalid_state("Browser download pending"));
+            }
+            reserve_path(&db, &mut new_task, conflict)?;
+            let created = db.create_task_confirmed(
+                new_task,
+                receipt.as_ref(),
+                confirm.as_ref().map(|c| (c.rev, c.skip.unwrap_or(false))),
             )?;
-            let created = db.create_task_with_receipt(new_task, receipt.as_ref())?;
             let meta = db.meta()?;
             (
                 Self::record_to_row(&created, None),
@@ -1670,6 +1796,9 @@ impl DaemonApp {
             catalog_rev,
             payload: WsEventPayload::TaskCreated(row.clone()),
         });
+        if from_browser && confirm.is_none() && row.status == WireTaskStatus::Queued {
+            let _ = self.events_tx.send(BroadcastEvent::BrowserStarted(row.id.clone()));
+        }
         if kind != WireTaskKind::Bittorrent { self.queue_changed.notify_one(); }
         Ok(row)
     }
@@ -1820,6 +1949,21 @@ impl DaemonApp {
                 }
             };
 
+            let cancel_active = next == TaskStatus::Canceled
+                && matches!(
+                    current.status,
+                    TaskStatus::Probing
+                        | TaskStatus::Running
+                        | TaskStatus::Muxing
+                        | TaskStatus::Verifying
+                        | TaskStatus::Finalizing
+                        | TaskStatus::Pausing
+                );
+            let next = if cancel_active {
+                TaskStatus::Pausing
+            } else {
+                next
+            };
             let updated = db.transition_task_status(
                 id,
                 Some(expected_rev as i64),
@@ -1830,9 +1974,22 @@ impl DaemonApp {
                 now_ms() as i64,
             )?;
             let meta = db.meta()?;
-            if matches!(next, TaskStatus::Paused | TaskStatus::Canceled | TaskStatus::Queued) {
+            if next == TaskStatus::Canceled
+                && let Err(e) = db.cleanup_canceled(id)
+            {
+                tracing::warn!(%e,"cancel cleanup failed");
+            }
+            if cancel_active
+                || matches!(
+                    next,
+                    TaskStatus::Paused | TaskStatus::Canceled | TaskStatus::Queued
+                )
+            {
                 let mut rt = self.rt.write().unwrap();
-                if next == TaskStatus::Canceled {
+                if cancel_active {
+                    rt.canceling.insert(id.into());
+                }
+                if cancel_active || next == TaskStatus::Canceled {
                     rt.live.remove(id);
                 }
                 if let Some(live) = rt.live.get_mut(id) {
@@ -2230,6 +2387,13 @@ impl DaemonApp {
     }
 
     pub fn put_rules(&self, expected_rev: u64, value: RulesConfig) -> Result<RulesView, ApiError> {
+        if value
+            .hosts
+            .iter()
+            .any(|h| h.site.trim().is_empty() || !(1..=32).contains(&h.max_connections))
+        {
+            return Err(destination::invalid("Invalid host or connection limit"));
+        }
         let json = serde_json::to_string(&value)
             .map_err(|e| ApiError::new(400, "INVALID_JSON", e.to_string(), false))?;
         let (rev, seq, catalog_rev) = {
@@ -2273,6 +2437,15 @@ impl DaemonApp {
         let (rev, next, seq, catalog_rev) = {
             let mut db = self.db.lock().unwrap();
             let mut next = Self::load_settings_locked(&db);
+            if let Some(value) = patch.category_routing {
+                next.category_routing = value;
+            }
+            if let Some(value) = patch.confirm_downloads {
+                next.confirm_downloads = value;
+            }
+            if let Some(value) = patch.notify_on_complete {
+                next.notify_on_complete = value;
+            }
             if let Some(strict) = patch.strict_http_resume {
                 next.strict_http_resume = strict;
             }
@@ -2375,6 +2548,7 @@ impl DaemonApp {
             if let Some(ls) = patch.launch_at_startup {
                 next.launch_at_startup = ls;
             }
+            destination::validate_settings(&next)?;
             let json = serde_json::to_string(&next)
                 .map_err(|e| ApiError::new(500, "STORAGE_ERROR", e.to_string(), false))?;
             let next_rev = db.save_settings(expected_rev as i64, &json, None)?;
@@ -2432,6 +2606,7 @@ impl DaemonApp {
         };
 
         let settings = Self::load_settings_locked(&db);
+        let rules = Self::load_rules_locked(&db);
         let mut cmds = Vec::new();
         let global_limit_bps = effective_speed_limit(
             &Self::load_rules_locked(&db),
@@ -2490,6 +2665,7 @@ impl DaemonApp {
                 }
             };
             let bt = rec.kind == TaskKind::Bittorrent;
+            let host_limit = destination::host_limit(rec.host.as_deref(), &rules);
             let (selected_files_mask, sequential, private_torrent) = if bt {
                 match db.torrent_options(&rec.id) {
                     Ok(options) => options,
@@ -2539,7 +2715,15 @@ impl DaemonApp {
                 engine_hint,
                 selection: src.selection,
                 priority: rec.priority,
-                max_connections: if bt { None } else { rec.max_connections.or(Some(settings.max_connections)) },
+                max_connections: if bt {
+                    None
+                } else {
+                    Some(
+                        rec.max_connections
+                            .unwrap_or(settings.max_connections)
+                            .min(host_limit.unwrap_or(32)),
+                    )
+                },
                 speed_limit_bps: rec.speed_limit_bps,
                 proxy: settings.proxy.clone(),
                 global_limit_bps,
@@ -2914,6 +3098,13 @@ impl DaemonApp {
             ) {
                 return;
             }
+            let canceling = self.rt.write().unwrap().canceling.remove(task_id);
+            let next_status = if canceling && next_status != TaskStatus::Completed {
+                TaskStatus::Canceled
+            } else {
+                next_status
+            };
+            let err_json = if canceling { None } else { err_json };
             let from = Self::core_to_wire_status(cur.status);
             let final_file_id_bytes = if next_status == TaskStatus::Completed {
                 let target = final_path.as_deref().unwrap_or(&cur.final_path);
@@ -2965,6 +3156,11 @@ impl DaemonApp {
             // last speculative progress sample.
             rt.live.remove(task_id);
             let row = Self::record_to_row(&updated, rt.live.get(task_id));
+            if next_status == TaskStatus::Canceled
+                && let Err(e) = db.cleanup_canceled(task_id)
+            {
+                tracing::warn!(%e,"cancel cleanup failed");
+            }
             let payload = match updated.status {
                 TaskStatus::Completed => WsEventPayload::TaskCompleted(row),
                 TaskStatus::Failed => WsEventPayload::TaskFailed(row),
@@ -3076,6 +3272,7 @@ impl DaemonApp {
         profile_id: &str,
         capture: CapturePayload,
     ) -> Result<DecisionPayload, ApiError> {
+        destination::validate_settings(&self.get_settings().value)?;
         let mut db = self.db.lock().unwrap();
         let rules = Self::load_rules_locked(&db);
         if rules.interception.paused {
@@ -3083,6 +3280,22 @@ impl DaemonApp {
                 accepted: false,
                 fallback_to_browser: true,
                 reason: "INTERCEPTION_PAUSED".to_string(),
+            });
+        }
+        if capture.source.method == Some(WireHttpMethod::Post)
+            && (capture.source.post_body_base64.as_deref().is_none_or(|s| {
+                s.is_empty() || base64::engine::general_purpose::STANDARD.decode(s).is_err()
+            }) || capture
+                .source
+                .headers
+                .as_ref()
+                .and_then(|h| h.content_type.as_ref())
+                .is_some_and(|ct| ct.to_lowercase().contains("multipart/")))
+        {
+            return Ok(DecisionPayload::Rejected {
+                accepted: false,
+                fallback_to_browser: true,
+                reason: "POST_NOT_REPLAYABLE".into(),
             });
         }
         let req_bytes = serde_json::to_vec(&capture).unwrap_or_default();
@@ -3118,127 +3331,142 @@ impl DaemonApp {
 
     pub fn handoff_commit(
         &self,
-        profile_id: &str,
-        capture_id: &str,
+        profile: &str,
+        capture: &str,
     ) -> Result<HandoffStatePayload, ApiError> {
-        let (state_payload, created_event) = {
-            let mut db = self.db.lock().unwrap();
-            let Some(existing) = db.get_handoff(profile_id, capture_id)? else {
-                return Ok(HandoffStatePayload {
-                    state: HandoffState::Unknown,
-                    task_id: None,
-                });
-            };
-            match existing.state {
-                DbHandoffState::Committed => {
-                    return Ok(HandoffStatePayload {
-                        state: HandoffState::Committed,
-                        task_id: Some(existing.task_id),
-                    });
-                }
-                DbHandoffState::Aborted => {
-                    return Ok(HandoffStatePayload {
-                        state: HandoffState::Aborted,
-                        task_id: None,
-                    });
-                }
-                DbHandoffState::Prepared => {
-                    let decrypted = db.decrypt_handoff_request(profile_id, capture_id)?;
-                    let cap: CapturePayload = serde_json::from_slice(decrypted.as_slice())
+        self.commit_capture(profile, capture, false)
+    }
+    pub fn commit_capture(
+        &self,
+        profile: &str,
+        capture: &str,
+        draft: bool,
+    ) -> Result<HandoffStatePayload, ApiError> {
+        let (id, cap) = {
+            let db = self.db.lock().unwrap();
+            match db.get_handoff(profile, capture)? {
+                Some(h) if h.state == DbHandoffState::Prepared => {
+                    let secret = db.decrypt_handoff_request(profile, capture)?;
+                    let cap: CapturePayload = serde_json::from_slice(secret.as_slice())
                         .map_err(|e| ApiError::new(500, "STORAGE_ERROR", e.to_string(), false))?;
-                    let new_task = self.build_new_task_record(
-                        &db,
-                        existing.task_id.clone(),
-                        cap.source.url,
-                        cap.source.method,
-                        cap.source.headers,
-                        cap.source.post_body_base64,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Vec::new(),
-                        WireTaskKind::Http,
-                        false,
-                        cap.filename.or(cap.page_title),
-                        None,
-                        None,
-                        0,
-                        None,
-                        None,
-                        true,
-                        None,
-                        vec![],
-                        None,
-                        None,
-                        Some(profile_id.to_owned()),
-                        true,
-                    )?;
-                    let (handoff, created_task) =
-                        db.commit_handoff(profile_id, capture_id, new_task, now_ms() as i64)?;
-                    let meta = db.meta()?;
-                    let row = Self::record_to_row(&created_task, None);
-                    (
-                        HandoffStatePayload {
-                            state: HandoffState::Committed,
-                            task_id: Some(handoff.task_id),
-                        },
-                        Some(BroadcastEvent::Durable {
-                            seq: meta.change_seq.max(0) as u64,
-                            catalog_rev: meta.catalog_rev.max(0) as u64,
-                            payload: WsEventPayload::TaskCreated(row),
-                        }),
-                    )
+                    (h.task_id, cap)
+                }
+                _ => {
+                    drop(db);
+                    return self.handoff_status(profile, capture);
                 }
             }
         };
-
-        if let Some(ev) = created_event {
+        let result = if draft && self.get_settings().value.confirm_downloads {
+            self.save_draft(
+                profile,
+                Some((&id, capture)),
+                if cap.incognito == Some(true) {
+                    DraftSource::PrivateFile(cap.source)
+                } else {
+                    DraftSource::File(cap.source)
+                },
+                cap.filename,
+                cap.mime,
+                cap.size_bytes,
+            )
+            .map(|_| ())
+        } else {
+            let mut task = self.build_new_task_record(
+                cap.mime,
+                id,
+                cap.source.url,
+                cap.source.method,
+                cap.source.headers,
+                cap.source.post_body_base64,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                WireTaskKind::Http,
+                false,
+                cap.filename,
+                None,
+                None,
+                0,
+                None,
+                None,
+                true,
+                None,
+                vec![],
+                None,
+                None,
+                Some(profile.to_owned()),
+                true,
+            )?;
+            task.total_bytes = cap.size_bytes;
+            let mut db = self.db.lock().unwrap();
+            if !db
+                .get_handoff(profile, capture)?
+                .is_some_and(|h| h.state == DbHandoffState::Prepared)
+            {
+                drop(db);
+                return self.handoff_status(profile, capture);
+            }
+            reserve_path(&db, &mut task, None)?;
+            let (_, created) = db.commit_handoff(profile, capture, task, now_ms() as i64)?;
+            let meta = db.meta()?;
+            let _ = self.events_tx.send(BroadcastEvent::Durable {
+                seq: meta.change_seq as u64,
+                catalog_rev: meta.catalog_rev as u64,
+                payload: WsEventPayload::TaskCreated(Self::record_to_row(&created, None)),
+            });
+            let _ = self.events_tx.send(BroadcastEvent::BrowserStarted(created.id));
             self.queue_changed.notify_one();
-            let _ = self.events_tx.send(ev);
+            Ok(())
+        };
+        let status = self.handoff_status(profile, capture)?;
+        if status.state != HandoffState::Committed {
+            result?;
         }
-        Ok(state_payload)
+        Ok(status)
     }
-
-    pub fn handoff_abort(&self, profile_id: &str, capture_id: &str) -> HandoffStatePayload {
-        let mut db = self.db.lock().unwrap();
-        match db.abort_handoff(profile_id, capture_id, now_ms() as i64) {
-            Ok(rec) if rec.state == DbHandoffState::Committed => HandoffStatePayload {
-                state: HandoffState::Committed,
-                task_id: Some(rec.task_id),
-            },
-            _ => HandoffStatePayload {
-                state: HandoffState::Aborted,
-                task_id: None,
-            },
-        }
+    pub fn handoff_abort(
+        &self,
+        profile: &str,
+        capture: &str,
+    ) -> Result<HandoffStatePayload, ApiError> {
+        self.db
+            .lock()
+            .unwrap()
+            .abort_handoff(profile, capture, now_ms() as i64)?;
+        self.handoff_status(profile, capture)
     }
-
-    pub fn handoff_status(&self, profile_id: &str, capture_id: &str) -> HandoffStatePayload {
-        let db = self.db.lock().unwrap();
-        match db.get_handoff(profile_id, capture_id) {
-            Ok(Some(rec)) => match rec.state {
-                DbHandoffState::Prepared => HandoffStatePayload {
-                    state: HandoffState::Prepared,
-                    task_id: Some(rec.task_id),
-                },
-                DbHandoffState::Committed => HandoffStatePayload {
-                    state: HandoffState::Committed,
-                    task_id: Some(rec.task_id),
-                },
-                DbHandoffState::Aborted => HandoffStatePayload {
-                    state: HandoffState::Aborted,
-                    task_id: None,
-                },
-            },
-            _ => HandoffStatePayload {
-                state: HandoffState::Unknown,
-                task_id: None,
-            },
-        }
+    pub fn handoff_status(
+        &self,
+        profile: &str,
+        capture: &str,
+    ) -> Result<HandoffStatePayload, ApiError> {
+        let record = self.db.lock().unwrap().get_handoff(profile, capture)?;
+        let state = match record.as_ref().map(|r| r.state) {
+            None => HandoffState::Unknown,
+            Some(DbHandoffState::Prepared) => HandoffState::Prepared,
+            Some(DbHandoffState::Committed) => HandoffState::Committed,
+            Some(DbHandoffState::Aborted) => HandoffState::Aborted,
+        };
+        let task_id = record
+            .filter(|_| state != HandoffState::Aborted)
+            .map(|r| r.task_id);
+        let draft = match &task_id {
+            Some(id) if state == HandoffState::Committed => self.drafts(Some(id))?.pop(),
+            _ => None,
+        };
+        Ok(HandoffStatePayload {
+            state,
+            task_id,
+            draft_id: draft.as_ref().map(|d| d.id.clone()),
+            category: draft.as_ref().map(|d| d.category),
+            filename: draft.map(|d| d.filename),
+        })
     }
 }
 
@@ -3303,11 +3531,54 @@ fn parse_optional_sha256(hex_str: Option<&str>) -> Result<Option<[u8; 32]>, ApiE
     Ok(Some(arr))
 }
 
-fn resolve_unique_db_path(db: &DbRepository, desired: &Path) -> Result<PathBuf, ApiError> {
+fn part_for(id: &str, path: &Path) -> Result<String, ApiError> {
+    let id = pdm_core::task::task_id_from_str(id)
+        .map_err(|_| ApiError::invalid_state("Invalid task ID"))?;
+    Ok(pdm_storage::path_util::task_staging_paths(path, &id)
+        .part
+        .to_string_lossy()
+        .into_owned())
+}
+fn reserve_path(
+    db: &DbRepository,
+    t: &mut NewTask,
+    conflict: Option<pdm_ipc::WireConflictPolicy>,
+) -> Result<(), ApiError> {
+    let path = resolve_unique_db_path(db, Path::new(&t.final_path), conflict)?;
+    t.filename = path.file_name().unwrap().to_string_lossy().into_owned();
+    if path != Path::new(&t.final_path) {
+        t.part_path = part_for(&t.id, &path)?;
+    }
+    t.final_path = path.to_string_lossy().into_owned();
+    Ok(())
+}
+fn resolve_unique_db_path(
+    db: &DbRepository,
+    desired: &Path,
+    conflict: Option<pdm_ipc::WireConflictPolicy>,
+) -> Result<PathBuf, ApiError> {
     for n in 0..=9999 {
-        let path = if n == 0 { desired.to_owned() } else { pdm_storage::path_util::collision_candidate(desired, n) };
-        if !db.path_reserved(&path)? && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            return Ok(path);
+        let path = if n == 0 {
+            desired.to_owned()
+        } else {
+            pdm_storage::path_util::collision_candidate(desired, n)
+        };
+        if !db.path_reserved(&path)? {
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+                Err(e) => {
+                    return Err(ApiError::new(
+                        422,
+                        "DIRECTORY_UNAVAILABLE",
+                        e.to_string(),
+                        true,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if conflict == Some(pdm_ipc::WireConflictPolicy::Fail) {
+            return Err(DbError::PathConflict(path.display().to_string()).into());
         }
     }
     Err(ApiError::invalid_state("No available destination path"))
@@ -3381,6 +3652,81 @@ fn _keep_imports(_: HttpSource, _: WireSelection) {}
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    #[test]
+    fn cancel_waits_for_receipt_then_removes_only_owned_files() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let app = DaemonApp::open(None, dir.clone(), vec![]).unwrap();
+        let row = http_task(&app, "partial.bin", 0);
+        assert!(app.mark_task_running(&row.id, row.rev + 1));
+        let part = app
+            .db
+            .lock()
+            .unwrap()
+            .get_task(&row.id)
+            .unwrap()
+            .unwrap()
+            .part_path;
+        std::fs::write(&part, b"partial").unwrap();
+        let other = dir.join("unrelated");
+        std::fs::write(&other, b"user").unwrap();
+        let file_id = pdm_storage::platform::file_identity_from_path(Path::new(&part))
+            .unwrap()
+            .to_bytes();
+        let row = app.transition_task(&row.id, row.rev + 1, "cancel").unwrap();
+        assert!(app.delete_task(&row.id, row.rev, false).is_err());
+        app.finish_with_receipt(
+            &row.id,
+            pdm_ipc::TransferOutcome::Canceled,
+            None,
+            None,
+            None,
+            vec![pdm_ipc::control::OwnedPathRecord {
+                path: part.clone(),
+                directory: false,
+                file_id,
+            }],
+        );
+        assert_eq!(
+            app.get_task_detail(&row.id).unwrap().task.status,
+            WireTaskStatus::Canceled
+        );
+        assert!(!Path::new(&part).exists());
+        assert!(other.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn destination_rules_paths_and_conflict() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let app = DaemonApp::open(None, dir.clone(), vec![]).unwrap();
+        let rules=serde_json::from_value(serde_json::json!({"future":1,"categories":[{"match":{"site":"*.example.org","extension":"csv"},"category":"archives"}],"hosts":[{"site":"*.example.org","max_connections":3}]})).unwrap();
+        app.put_rules(app.get_rules().rev, rules).unwrap();
+        let mut req:CreateTaskRequest=serde_json::from_value(serde_json::json!({"source":{"type":"http","url":"https://files.example.org/a.csv"},"conflict":"fail"})).unwrap();
+        for bad in ["", "relative", "..", "C:\\bad\nname"] {
+            req.directory = Some(bad.into());
+            assert!(app.create_task(req.clone(), false).is_err());
+            assert!(
+                app.patch_settings(
+                    app.get_settings().rev,
+                    SettingsPatch {
+                        default_dir: Some(bad.into()),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+        req.directory = None;
+        let first = app.create_task(req.clone(), false).unwrap();
+        assert_eq!(first.category, WireCategory::Archives);
+        let detail = app.get_task_detail(&first.id).unwrap();
+        assert_eq!(
+            PathBuf::from(detail.final_path),
+            dir.join("压缩包").join("a.csv")
+        );
+        assert_eq!(detail.max_connections, Some(3));
+        assert!(app.create_task(req, false).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn exact_path_reservations_and_independent_peer_settings() {
         let app = DaemonApp::open(None, std::env::temp_dir(), vec![]).unwrap();
@@ -3530,7 +3876,7 @@ mod batch_tests {
         .unwrap();
         let row = app.create_media_task(request, false).unwrap();
         let id = pdm_core::task::task_id_from_str(&row.id).unwrap();
-        let root = dir.join(".pdm-staging");
+        let root = dir.join("视频").join(".pdm-staging");
         let cache = pdm_core::storage::prepare_media_staging(&root, id).unwrap();
         let staged = app
             .db
@@ -3556,6 +3902,52 @@ mod batch_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn browser_retry_only_consumes_draft_after_original_connection_accepts() {
+        let app = DaemonApp::open(None, std::env::temp_dir(), vec![]).unwrap();
+        let source = HttpSource {
+            kind: Default::default(),
+            url: "https://example.org/file.zip".into(),
+            method: None,
+            headers: None,
+            post_body_base64: None,
+        };
+        let private = app.save_draft("p", None, DraftSource::PrivateFile(source.clone()), None, None, Some(10)).unwrap();
+        assert!(!private.browser_retry);
+        assert!(app.browser_retry(&private.id).await.is_err());
+        let draft = app
+            .save_draft("p", None, DraftSource::File(source), None, None, Some(10))
+            .unwrap();
+        assert!(draft.browser_retry);
+        assert!(app.browser_retry(&draft.id).await.is_err());
+        app.register_extension(ExtensionStatus {
+            profile_id: "p".into(),
+            browser: pdm_ipc::ws::BrowserBrand::Chrome,
+            version: "1".into(),
+            connected: true,
+            rules_rev: 1,
+            connection_id: "active".into(),
+            last_seen_ms: 1,
+        });
+        let mut events = app.subscribe_events();
+        for success in [false, true] {
+            let acknowledge = async {
+                let BroadcastEvent::BrowserRetry { connection, id, .. } =
+                    events.recv().await.unwrap()
+                else {
+                    panic!("Expected retry")
+                };
+                assert_eq!(connection, "active");
+                assert!(app.browser_retried("stale", "p", &id, true).is_err());
+                assert!(app.cancel_draft(&id).is_err());
+                app.browser_retried(&connection, "p", &id, success).unwrap();
+            };
+            let (result, _) = tokio::join!(app.browser_retry(&draft.id), acknowledge);
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(app.owns_draft("p", &draft.id).unwrap(), !success);
+            assert!(!app.owns_draft("other", &draft.id).unwrap());
+        }
+    }
     #[test]
     fn old_connection_cannot_disconnect_new_hello() {
         let app = DaemonApp::open(None, std::env::temp_dir(), vec![]).unwrap();
@@ -3585,9 +3977,13 @@ mod batch_tests {
             "tool_paths",
             "media_preferences",
             "clipboard_mode",
+            "category_routing",
+            "confirm_downloads",
+            "notify_on_complete",
         ] {
             old.as_object_mut().unwrap().remove(field);
         }
+        old["future_setting"] = true.into();
         old["close_to_tray"] = false.into();
         old["max_tasks"] = 7.into();
         app.db
@@ -3596,6 +3992,11 @@ mod batch_tests {
             .save_settings(settings.rev as i64, &old.to_string(), None)
             .unwrap();
         let loaded = app.get_settings().value;
+        assert!(
+            loaded.category_routing.enabled
+                && loaded.confirm_downloads
+                && loaded.notify_on_complete
+        );
         assert_eq!(loaded.max_tasks, 7);
         assert!(!loaded.close_to_tray);
         assert_eq!(loaded.locale, pdm_ipc::Locale::ZhCn);

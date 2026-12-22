@@ -19,22 +19,21 @@ fn failed() -> Fault {
     )
 }
 fn external_failed(stderr: &str) -> Fault {
-    let detail = stderr
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| line.starts_with("ERROR:"))
-        .or_else(|| {
-            stderr
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| !line.is_empty() && !line.starts_with("WARNING:"))
-        })
-        .map(|s| s.chars().take(240).collect::<String>());
+    let code = ytdlp::classify(stderr);
+    let message = match code {
+        "AUTH_EXPIRED" => "Sign in to the site and retry with browser cookies",
+        "MEDIA_URL_EXPIRED" => "Media URL expired or access denied",
+        "RESOLVER_RUNTIME_MISSING" => "JavaScript runtime unavailable",
+        _ if stderr.to_lowercase().contains("proxy") => "Could not connect to proxy",
+        _ => "External media download or merge failed",
+    };
     Fault::new(
-        "EXTERNAL_DOWNLOAD_FAILED",
-        detail.unwrap_or_else(|| "External media download or merge failed".into()),
+        if code == "RESOLVE_FAILED" {
+            "EXTERNAL_DOWNLOAD_FAILED"
+        } else {
+            code
+        },
+        message,
         true,
     )
 }
@@ -220,17 +219,33 @@ async fn external(
     task: &TaskDescriptor,
     cx: &Context,
     container: Option<&str>,
+    proxy: Option<&str>,
+    cancel: &CancellationToken,
 ) -> Result<PathBuf, Fault> {
     let tools = tools::status(paths).await;
     let mut progress = Progress::default();
     for remote in [true, false] {
         let mut cmd = ytdlp::command(&tools, remote).map_err(convert)?;
+        let cookies = process::CookieFile::for_page(
+            &src.original_url,
+            src.original_headers
+                .as_ref()
+                .and_then(|h| h.cookie.as_deref()),
+        )
+        .map_err(storage)?;
+        if let Some(file) = &cookies {
+            file.apply(&mut cmd);
+        }
+        cmd.args(["--proxy", proxy.unwrap_or("")]);
+        if let Some(limit) = task.speed_limit_bps {
+            cmd.arg("--limit-rate").arg(limit.to_string());
+        }
         cmd.current_dir(dir).args([
             "--newline",
             "--progress",
             "--no-colors",
             "--concurrent-fragments",
-            "8",
+            &task.max_connections.unwrap_or(8).clamp(1, 32).to_string(),
             "--fragment-retries",
             "5",
             "--socket-timeout",
@@ -274,7 +289,7 @@ async fn external(
         };
         let out = process::run(
             &mut cmd,
-            &CancellationToken::new(),
+            cancel,
             Duration::from_secs(7 * 86400),
             Some(&mut line),
         )
@@ -301,7 +316,7 @@ async fn ordered(
     let ffmpeg = tools
         .ffmpeg
         .path
-        .ok_or_else(|| Fault::new("RESOLVER_MISSING", "FFmpeg required", false))?;
+        .ok_or_else(|| Fault::new("FFMPEG_MISSING", "FFmpeg required", false))?;
     let mut list = String::new();
     let mut done = 0u64;
     let mut progress = Progress::default();
@@ -351,10 +366,11 @@ async fn ordered(
     tokio::fs::write(dir.join("concat.txt"), list)
         .await
         .map_err(storage)?;
-    let name = if task.destination.extension().is_some_and(|v| v == "mkv") {
-        "joined.mkv"
-    } else {
-        "joined.mp4"
+    let name = match task.destination.extension().and_then(|s| s.to_str()) {
+        Some("mkv") => "joined.mkv",
+        Some("webm") => "joined.webm",
+        Some("m4a") => "joined.m4a",
+        _ => "joined.mp4",
     };
     let mut cmd = tokio::process::Command::new(ffmpeg);
     cmd.current_dir(dir).args([
@@ -414,6 +430,7 @@ async fn staged(
     cx: &Context,
     transport: &dyn HttpTransport,
     container: Option<&str>,
+    proxy: Option<&str>,
 ) -> Result<Exit, Fault> {
     let sink = cx
         .store
@@ -424,16 +441,18 @@ async fn staged(
         .await?;
     let target = sink.external_target().await?;
     let dir = pdm_core::storage::prepare_media_staging(&cx.scratch, task.id).map_err(storage)?;
+    let cancel = CancellationToken::new();
     let work = async {
         if src.delivery_plan == DeliveryPlan::OrderedFragments {
             ordered(src, paths, &dir, task, cx, transport).await
         } else {
-            external(src, paths, &dir, task, cx, container).await
+            external(src, paths, &dir, task, cx, container, proxy, &cancel).await
         }
     };
     let output = tokio::select! {
         biased;
         exit = stopped(cx.host.as_ref()) => {
+            cancel.cancel();
             if exit==Exit::Cancelled {let _=tokio::fs::remove_dir_all(&dir).await;}
             return Ok(exit);
         },
@@ -485,6 +504,7 @@ async fn attempt(
     src: &ResolvedSource,
     paths: &ToolPaths,
     container: Option<String>,
+    proxy: Option<&pdm_ipc::ProxyConfig>,
 ) -> Result<Exit, Fault> {
     let mut desc = task.clone();
     desc.source = TaskSource::Uri(src.video.url.clone());
@@ -504,6 +524,7 @@ async fn attempt(
                 cx,
                 stack.transport.as_ref(),
                 container.as_deref(),
+                pdm_resolver::proxy::effective(proxy, &src.original_url).as_deref(),
             )
             .await;
         }
@@ -539,6 +560,9 @@ async fn attempt(
             pdm_core::ProtocolEngine::probe(stack.http_engine.as_ref(), &desc, context).await?
         }
         DeliveryPlan::Hls | DeliveryPlan::Dash => {
+            if src.media_identity.provider == "direct" && desc.selection == ["original"] {
+                desc.selection.clear();
+            }
             stack
                 .media_engine
                 .probe_with_manifest(&desc, context, None, headers)
@@ -556,8 +580,9 @@ pub(super) async fn execute(
     src: Box<ResolvedSource>,
     paths: ToolPaths,
     container: Option<String>,
+    proxy: Option<&pdm_ipc::ProxyConfig>,
 ) -> Result<Exit, Fault> {
-    let result = attempt(rt, stack, task, &cx, &src, &paths, container.clone()).await;
+    let result = attempt(rt, stack, task, &cx, &src, &paths, container.clone(), proxy).await;
     let expired = result.as_ref().is_err_and(|f| {
         matches!(f.upstream_status, Some(403 | 410)) || f.code == "MEDIA_URL_EXPIRED"
     });
@@ -572,14 +597,16 @@ pub(super) async fn execute(
     let cancel = CancellationToken::new();
     let plan = tokio::select! {
         exit = stopped(cx.host.as_ref()) => return Ok(exit),
-        plan = router::resolve(&req, &paths, &cancel, true) => plan.map_err(convert)?,
+        plan = router::resolve(&req, &paths, &cancel, true,proxy) => plan.map_err(convert)?,
     };
     let fresh = refreshed(&src, &plan)?;
-    attempt(rt, stack, task, &cx, &fresh, &paths, container).await
+    attempt(rt, stack, task, &cx, &fresh, &paths, container, proxy).await
 }
 
 fn refresh_request(src: &ResolvedSource) -> StartMediaResolutionRequest {
     StartMediaResolutionRequest {
+        page_title: None,
+        force_refresh: true,
         url: src.original_url.clone(),
         headers: src.original_headers.clone().or_else(|| {
             let original = Url::parse(&src.original_url).ok()?;
@@ -599,7 +626,7 @@ fn refreshed(src: &ResolvedSource, plan: &pdm_ipc::MediaPlan) -> Result<Resolved
         ));
     }
     let ids = &src.provider_format_ids;
-    let fresh = model::select(
+    let mut fresh = model::select(
         plan,
         &src.original_url,
         ids.first().ok_or_else(failed)?,
@@ -608,6 +635,14 @@ fn refreshed(src: &ResolvedSource, plan: &pdm_ipc::MediaPlan) -> Result<Resolved
     .map_err(convert)?;
     if fresh.provider_format_ids != *ids {
         return Err(failed());
+    }
+    fresh.original_headers = src.original_headers.clone();
+    fresh.profile_id = src.profile_id.clone();
+    if src.delivery_plan == DeliveryPlan::OrderedFragments
+        && fresh.delivery_plan == DeliveryPlan::Progressive
+    {
+        fresh.fragments = vec![fresh.video.clone()];
+        fresh.delivery_plan = DeliveryPlan::OrderedFragments;
     }
     Ok(fresh)
 }
@@ -788,7 +823,16 @@ mod integration {
                 host,
                 store: Arc::new(rt.part_store.for_execution()),
             };
-            let result = staged(&src, &Default::default(), &task, &cx, &transport, None).await;
+            let result = staged(
+                &src,
+                &Default::default(),
+                &task,
+                &cx,
+                &transport,
+                None,
+                None,
+            )
+            .await;
             assert_eq!(result, Ok(Exit::Completed), "{delivery:?}");
             assert!(
                 rx.try_recv().is_ok_and(|snap| snap.accepted_bytes > 0),

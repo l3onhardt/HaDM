@@ -66,7 +66,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   images: "Images",
   other: "Other",
   settings: "Settings",
-  rules: "Download limits",
+  rules: "Rules",
   collapse: "Collapse sidebar",
   expand: "Expand sidebar",
   search: "Search or paste a link",

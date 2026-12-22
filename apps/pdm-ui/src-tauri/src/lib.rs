@@ -221,6 +221,45 @@ async fn daemon_file_action(id: String, action: String) -> Result<Value, String>
 }
 
 #[tauri::command]
+async fn daemon_rules(payload: Option<Value>, rev: Option<u64>) -> Result<Value, String> {
+    pipe_client::request_json(
+        if payload.is_some() { "PUT" } else { "GET" },
+        "/api/v1/rules",
+        payload.as_ref(),
+        payload.is_some(),
+        rev,
+    )
+    .await
+}
+#[tauri::command]
+async fn daemon_destination(payload: Value) -> Result<Value, String> {
+    pipe_client::request_json("POST", "/api/v1/destination", Some(&payload), false, None).await
+}
+#[tauri::command]
+async fn daemon_drafts(
+    id: Option<String>,
+    action: Option<String>,
+    payload: Option<Value>,
+) -> Result<Value, String> {
+    let mut path = "/api/v1/download-drafts".to_owned();
+    if let Some(id) = id {
+        let id = uuid::Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+        path.push_str(&format!("/{id}"));
+    }
+    let method = if let Some(op) = action {
+        path.push_str(match op.as_str() {
+            "confirm" => "/confirm",
+            "cancel" => "/cancel",
+            "browser" => "/cancel?browser=1",
+            _ => return Err("Invalid action".into()),
+        });
+        "POST"
+    } else {
+        "GET"
+    };
+    pipe_client::request_json(method, &path, payload.as_ref(), false, None).await
+}
+#[tauri::command]
 async fn daemon_get_settings() -> Result<Value, String> {
     pipe_client::request_json("GET", "/api/v1/settings", None, false, None).await
 }
@@ -444,7 +483,11 @@ static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 
 #[tauri::command]
 fn frontend_ready(window: tauri::WebviewWindow) -> Result<Vec<String>, String> {
-    if window.label() == "main" {
+    let confirm = std::env::args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|a| a == ["--view", "confirm"]);
+    if window.label() == "main" && !confirm {
         window
             .set_title("哈DM — 哈基米 Download Manager")
             .map_err(|e| e.to_string())?;
@@ -455,7 +498,11 @@ fn frontend_ready(window: tauri::WebviewWindow) -> Result<Vec<String>, String> {
         unsafe {
             if windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(
                 hwnd,
-                windows_sys::core::w!("PDM.ReactReady.v1"),
+                if confirm {
+                    windows_sys::core::w!("PDM.ConfirmReady.v1")
+                } else {
+                    windows_sys::core::w!("PDM.ReactReady.v1")
+                },
                 hwnd,
             ) == 0
             {
@@ -470,11 +517,15 @@ fn frontend_ready(window: tauri::WebviewWindow) -> Result<Vec<String>, String> {
 }
 
 pub fn run() {
+    let confirm = std::env::args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|a| a == ["--view", "confirm"]);
     let tray_mode = std::env::args().any(|a| a == "--tray");
 
     #[cfg(windows)]
     let _instance = if !tray_mode && !mock_mode_enabled() {
-        match snap::acquire_instance().expect("PDM instance mutex") {
+        match snap::acquire_instance(confirm).expect("PDM instance mutex") {
             Some(lock) => Some(lock),
             None => {
                 let args: Vec<_> = std::env::args().skip(1).collect();
@@ -566,16 +617,33 @@ pub fn run() {
                 });
             } else {
                 // Build ONLY the full 1220x760 desktop window with Win11 Mica & Snap Layouts.
-                let mut main_builder =
-                    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                        .title("哈DM — 正在启动")
-                        .inner_size(1220.0, 760.0)
-                        .min_inner_size(600.0, 420.0)
-                        .decorations(false)
-                        .transparent(true)
-                        .shadow(true)
-                        .visible(false)
-                        .effects(EffectsBuilder::new().effect(Effect::Mica).build());
+                let mut main_builder = WebviewWindowBuilder::new(
+                    app,
+                    "main",
+                    WebviewUrl::App(
+                        if confirm {
+                            "index.html?mode=confirm"
+                        } else {
+                            "index.html"
+                        }
+                        .into(),
+                    ),
+                )
+                .title(if confirm {
+                    "哈DM"
+                } else {
+                    "哈DM — 正在启动"
+                })
+                .inner_size(
+                    if confirm { 588. } else { 1220. },
+                    if confirm { 640. } else { 760. },
+                )
+                .min_inner_size(if confirm { 480. } else { 600. }, 420.0)
+                .decorations(false)
+                .transparent(true)
+                .shadow(true)
+                .visible(false)
+                .effects(EffectsBuilder::new().effect(Effect::Mica).build());
                 #[cfg(windows)]
                 {
                     main_builder = main_builder.additional_browser_args(WEBVIEW2_LOW_MEMORY_ARGS);
@@ -610,6 +678,9 @@ pub fn run() {
                         trim_current_working_set();
                     }
                     WindowEvent::CloseRequested { api, .. } => {
+                        if confirm {
+                            return;
+                        }
                         api.prevent_close();
                         let handle = handle.clone();
                         tauri::async_runtime::spawn(async move {
@@ -683,6 +754,9 @@ pub fn run() {
             daemon_batch_op,
             daemon_file_action,
             daemon_get_settings,
+            daemon_rules,
+            daemon_destination,
+            daemon_drafts,
             daemon_patch_settings,
             daemon_shutdown,
             daemon_subscribe,

@@ -126,3 +126,14 @@ it('negotiates all capabilities and dispatches id-null events without consuming 
   for (const type of ['media.resolve.updated','media.task.updated','settings.updated']) listener({ id: null, version: 1, type, payload: {} });
   expect(events).toHaveBeenCalledTimes(3);
 });
+
+it('transparently refreshes an expired resolution before download', async () => {
+  const {sessions,native}=sessionFixture();
+  await sessions.start(frame);
+  sessions.update({...ready(),expires_ms:Date.now()-1});
+  native.resolveStart.mockResolvedValueOnce({...ready(),resolution_id:'fresh',revision:2});
+  await sessions.download(7,0,{resolution_id:'r',revision:5,variant_id:'v1',audio_id:'a'});
+  expect(native.resolveStart).toHaveBeenLastCalledWith(expect.objectContaining({force_refresh:true}));
+  expect(native.resolveDownload).toHaveBeenCalledWith(expect.objectContaining({resolution_id:'fresh',revision:2,variant_id:'v1'}));
+  sessions.clear(7);
+});

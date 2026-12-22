@@ -6,6 +6,7 @@ pub mod providers {
     pub mod ytdlp;
 }
 pub mod process;
+pub mod proxy;
 pub mod router;
 pub mod tools;
 pub mod updater;
